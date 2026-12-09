@@ -15,7 +15,7 @@ Supported scope: one optional Overlord source, one relay master, multiple slaves
 - cTrader OAuth and account discovery across multiple cTrader IDs.
 - Optional two-stage relay: Overlord source → one enabled master account → any number of configured slaves. Each hop uses a confirmed broker account and its own lot setting.
 - Confirmed market entries plus mirrored limit, stop and stop-limit orders, with their protection, amendments and cancellations.
-- SL/TP synchronization, proportional partial closes, and full closes.
+- SL/TP synchronization, proportional partial closes, and full closes. A stop loss is mandatory: entries without one are not copied. A take profit is optional and is mirrored only when the master sets one.
 - Detection of manual slave changes and restoration of master SL/TP management.
 - Combined portfolio equity and trading return (amount and percentage) since connection, with Berlin-day and period filters; position mappings, connection diagnostics, and activity log.
 - Trade journal, equity recording, analytics, and CSV export based on broker data.
@@ -90,7 +90,7 @@ Access is designed for a private administrator. Passwords use PBKDF2-SHA256 with
 ## Behavior and limitations
 
 - **Pause:** Stops new copies. Existing mappings still receive protection and closing changes. `ENGINE_TRADING_ENABLED=false` disables every trading command, including emergency closes.
-- **Execution:** New limit, stop and stop-limit entry orders are mirrored before execution, with fixed slave lots and SL/TP. Existing pending orders at startup are not copied retroactively. Each broker executes independently; prices and fill timing can differ. Fills reuse the pending mapping without a second market entry.
+- **Execution:** New limit, stop and stop-limit entry orders are mirrored before execution, with fixed slave lots and SL/TP. An entry whose master position or pending order has no stop loss is skipped and logged; a take profit is optional. A copied position keeps its stop loss when the master removes its own, so a slave never runs unprotected; a manual slave change still wins and is reported as an override. Existing pending orders at startup are not copied retroactively. Each broker executes independently; prices and fill timing can differ. Fills reuse the pending mapping without a second market entry.
 - **Reconnection:** Existing mappings are reconciled. Unmapped master positions created during an outage are not copied later.
 - **Emergency stop:** Closes every position and cancels pending orders on assigned slaves, including manual trades and other instruments. With an Overlord chain it also closes the relay master; the Overlord source stays unchanged. An unavailable broker connection prevents immediate liquidation.
 - **Protection rules:** May close slave positions independently of the master, for example when a position lacks an SL for too long. Defaults and reset conditions are documented in the operating guide.

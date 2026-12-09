@@ -31,8 +31,11 @@ class SafetyTests(fixtures.EngineTests):
         self.assertEqual(store.one('SELECT * FROM liquidations')['status'],'flat')
         self.conn.positions[999]=position(999,1000,symbol=99)
         await self.watchdog_tick(w);self.assertEqual(self.conn.positions[999].positionStatus,2)
-    async def test_missing_sl_exceeds_grace_then_closes(self):
-        self.source(position());await self.settle();w=safety.Watchdog(self.engine)
+    async def test_slave_without_stop_loss_exceeds_grace_then_closes(self):
+        await self.open_trade()
+        # The broker holds the slave position without protection despite the copy.
+        store.execute('UPDATE positions SET sl=NULL')
+        w=safety.Watchdog(self.engine)
         await self.watchdog_tick(w)
         w.since[(self.mapping()['id'],'unprotected')]=time.monotonic()-31
         await self.watchdog_tick(w)
@@ -60,11 +63,11 @@ class SafetyTests(fixtures.EngineTests):
         await self.watchdog_tick(w);self.assertEqual(store.one('SELECT * FROM liquidations')['status'],'flat')
     async def test_storm_blocks_entries_and_latches(self):
         with patch.dict(safety.DEFAULTS,{'max_entries':1}):
-            await self.open_trade();self.source(position(pid=102));await self.settle()
+            await self.open_trade();self.source(position(pid=102,sl=2990));await self.settle()
         self.assertEqual(sum(isinstance(r,M.ProtoOANewOrderReq) for r in self.conn.requests),1)
         self.assertEqual(store.setting('safety_latched'),'true')
     async def test_expired_signal_never_sent(self):
-        self.source(position());m=self.mapping()
+        self.source(position(sl=2990));m=self.mapping()
         store.execute('UPDATE mappings SET created=?',(time.time()-10,))
         await self.settle();self.assertFalse(self.conn.requests)
     async def test_loss_of_master_triggers_close(self):
@@ -85,7 +88,7 @@ class SafetyTests(fixtures.EngineTests):
         self.assertFalse(any(isinstance(r,M.ProtoOAClosePositionReq) for r in self.conn.requests[before:]))
 
     async def test_persisted_grace_survives_watchdog_restart(self):
-        self.source(position());await self.settle()
+        await self.open_trade();store.execute('UPDATE positions SET sl=NULL')
         w=safety.Watchdog(self.engine);await self.watchdog_tick(w)
         store.execute('UPDATE safety_timers SET started=?',(time.time()-40,))
         await self.watchdog_tick(safety.Watchdog(self.engine))

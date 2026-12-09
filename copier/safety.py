@@ -28,6 +28,8 @@ def guard(mapping):
     source=store.one('SELECT * FROM master_positions WHERE account_id=? AND position_id=?',(mapping['master_account'],mapping['master_position']))
     if not source or source['closed'] or time.time()-mapping['created']>policy()['max_signal_age']:
         raise EntryBlocked('Signal closed or too old')
+    # A copied entry always carries a stop loss.
+    if source['sl'] is None:raise EntryBlocked('Master position has no stop loss')
     a=store.account(mapping['slave_account'])
     if store.one("SELECT 1 FROM account_removals WHERE account_id IN (?,?) AND status='queued'",(mapping['master_account'],mapping['slave_account'])):raise EntryBlocked('Account removal is pending')
     if not a or not a['enabled']:raise EntryBlocked('Slave disabled')
@@ -43,6 +45,11 @@ def guard(mapping):
         raise EntryBlocked('Entry frequency or position limit exceeded')
 
 class EntryBlocked(Exception):pass
+
+def desired_protection(mapping,position,source):
+    """Slave protection that mirroring requires. A missing master stop loss keeps the current one."""
+    return {'sl':position['sl'] if mapping['sl_override'] else (source['sl'] if source['sl'] is not None else position['sl']),
+            'tp':position['tp'] if mapping['tp_override'] else source['tp']}
 
 class Watchdog:
     def __init__(self,engine):self.engine=engine;self.since={};self.tasks={}
@@ -66,7 +73,8 @@ class Watchdog:
             pos=store.one("SELECT * FROM positions WHERE account_id=? AND position_id=? AND status='open'",(slave['id'],m['slave_position']))
             src=store.one('SELECT * FROM master_positions WHERE account_id=? AND position_id=?',(master['id'],m['master_position']))
             if pos and src:
-                mismatch=any(not m[k+'_override'] and pos[k]!=src[k] for k in ('sl','tp'))
+                desired=desired_protection(m,pos,src)
+                mismatch=pos['sl']!=desired['sl'] or pos['tp']!=desired['tp']
                 if self.expired((m['id'],'protection'),mismatch,p['protection_timeout']):reason='SL/TP not confirmed before deadline'
                 if self.expired((m['id'],'unprotected'),pos['sl'] is None,p['unprotected_timeout']):reason='Slave without stop loss: protection deadline exceeded'
             if m['error'] and m['status']=='active':reason='Synchronization error: '+m['error']

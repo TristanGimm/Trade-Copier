@@ -3,10 +3,21 @@ import json
 import secrets
 import time
 from . import store, safety
-from .transport import M, BrokerError
+from .transport import M, BrokerError, protection_price
 from .protocol import OpenApiModelMessages_pb2 as Model
 
 FIELDS=('limitPrice','stopPrice','stopLoss','takeProfit','relativeStopLoss','relativeTakeProfit','expirationTimestamp','slippageInPoints','stopTriggerMethod')
+PRICES=('stopLoss','takeProfit','relativeStopLoss','relativeTakeProfit')
+
+def price(message,field):
+    """Present protection values only; an absent or explicit zero price is no protection."""
+    return protection_price(message,field) if field in ('stopLoss','takeProfit') else getattr(message,field) if message.HasField(field) else None
+
+def value(source,field):
+    """Same normalization for a stored command payload or a broker message."""
+    if isinstance(source,dict):raw=source.get(field)
+    else:return price(source,field)
+    return raw if raw else None
 
 def master_event(engine,account,order,position=None,allow_new=False):
     if order.orderType not in (2,3,6) or order.closingOrder or order.tradeData.symbolId!=account['symbol_id']:return
@@ -27,12 +38,15 @@ def master_event(engine,account,order,position=None,allow_new=False):
         return
     price=order.limitPrice if order.orderType==2 else order.stopPrice
     side=order.tradeData.tradeSide;sign=1 if side==1 else -1
-    sl=order.stopLoss if order.HasField('stopLoss') else price-sign*order.relativeStopLoss/100000 if order.HasField('relativeStopLoss') else None
-    tp=order.takeProfit if order.HasField('takeProfit') else price+sign*order.relativeTakeProfit/100000 if order.HasField('relativeTakeProfit') else None
-    store.execute('''INSERT INTO master_positions VALUES(?,?,?,?,?,?,?,?,?,0,1)
+    sl=protection_price(order,'stopLoss') or (price-sign*order.relativeStopLoss/100000 if order.HasField('relativeStopLoss') and order.relativeStopLoss else None)
+    tp=protection_price(order,'takeProfit') or (price+sign*order.relativeTakeProfit/100000 if order.HasField('relativeTakeProfit') and order.relativeTakeProfit else None)
+    store.execute('''INSERT INTO master_positions VALUES(?,?,?,?,?,?,?,?,?,0,?)
         ON CONFLICT(account_id,position_id) DO UPDATE SET volume=excluded.volume,sl=excluded.sl,tp=excluded.tp,price=excluded.price,updated=excluded.updated''',
-        (aid,-oid,order.tradeData.volume,order.tradeData.volume,side,sl,tp,price,stamp))
+        (aid,-oid,order.tradeData.volume,order.tradeData.volume,side,sl,tp,price,stamp,int(sl is not None)))
     fresh=allow_new and not old and store.setting('paused')=='false' and engine.trading_enabled() and time.time()*1000-stamp<=safety.policy()['max_signal_age']*1000
+    # A pending order without a stop loss is never copied; a take profit stays optional.
+    if fresh and sl is None:
+        fresh=False;store.audit('Copy skipped: master order #'+str(oid)+' has no stop loss.')
     if fresh:
         from .engine import lots_to_volume
         for slave in store.copy_targets(account['role']):
@@ -58,9 +72,8 @@ def slave_event(engine,account,order,position=None):
     store.execute("UPDATE commands SET status='reconciled',error=NULL WHERE mapping_id=? AND kind='open' AND status IN ('sending','uncertain')",(m['id'],))
     for cmd in store.rows("SELECT * FROM commands WHERE mapping_id=? AND kind='pending_amend' AND status='uncertain'",(m['id'],)):
         payload=json.loads(cmd['payload'])
-        prices=('stopLoss','takeProfit','relativeStopLoss','relativeTakeProfit')
-        same=all(order.HasField(k)==(k in payload) and (k not in payload or getattr(order,k)==payload[k]) for k in prices)
-        same=same and all(order.HasField(k) and getattr(order,k)==payload[k] for k in FIELDS if k in payload and k not in prices)
+        same=all(value(order,k)==value(payload,k) for k in PRICES)
+        same=same and all(value(order,k)==value(payload,k) for k in FIELDS if k in payload and k not in PRICES)
         if same:
             store.execute("UPDATE commands SET status='reconciled',error=NULL WHERE id=?",(cmd['id'],))
             store.execute("UPDATE mappings SET status='active',error=NULL WHERE id=?",(m['id'],))
@@ -99,11 +112,14 @@ async def sync(engine,mapping,source,slave):
         request=M.ProtoOAAmendOrderReq(ctidTraderAccountId=slave['broker_id'],orderId=mapping['slave_order'],trailingStopLoss=False)
         changed=False
         for field in FIELDS:
-            if order.HasField(field):
-                setattr(request,field,getattr(order,field))
-                if not actual.HasField(field) or getattr(order,field)!=getattr(actual,field):changed=True
-            elif field in ('stopLoss','takeProfit','relativeStopLoss','relativeTakeProfit') and actual.HasField(field):
-                changed=True
+            desired=price(order,field)
+            # A copied pending order never loses its stop loss; only add or move it.
+            if field=='stopLoss' and desired is None and price(order,'relativeStopLoss') is None:
+                desired=price(actual,'stopLoss')
+            if desired is not None:
+                setattr(request,field,desired)
+                if price(actual,field)!=desired:changed=True
+            elif price(actual,field) is not None:changed=True
         if changed:
             response=await engine.command(mapping,'pending_amend',request)
             if response is None:return True
@@ -111,8 +127,8 @@ async def sync(engine,mapping,source,slave):
                 slave_event(engine,slave,response.order,response.position)
                 return True
             if response.HasField('order'):
-                for field in ('stopLoss','takeProfit','relativeStopLoss','relativeTakeProfit'):
-                    if order.HasField(field)!=response.order.HasField(field) or (order.HasField(field) and getattr(order,field)!=getattr(response.order,field)):
+                for field in PRICES:
+                    if price(order,field)!=price(response.order,field):
                         raise BrokerError('Pending order protection not confirmed')
             else:
                 store.execute("UPDATE mappings SET status='uncertain',error='Pending amendment confirmation missing' WHERE id=?",(mid,))
@@ -121,7 +137,8 @@ async def sync(engine,mapping,source,slave):
         store.execute("UPDATE mappings SET status='closed',error='Pending entry no longer eligible' WHERE id=?",(mid,));return True
     request=M.ProtoOANewOrderReq(ctidTraderAccountId=slave['broker_id'],symbolId=slave['symbol_id'],orderType=order.orderType,tradeSide=order.tradeData.tradeSide,volume=mapping['initial_slave'],label=mapping['label'],clientOrderId=mid,timeInForce=order.timeInForce if order.HasField('timeInForce') else 2,trailingStopLoss=False)
     for field in FIELDS:
-        if order.HasField(field):setattr(request,field,getattr(order,field))
+        desired=price(order,field)
+        if desired is not None:setattr(request,field,desired)
     store.execute("UPDATE mappings SET status='opening' WHERE id=?",(mid,))
     try:response=await engine.command(mapping,'open',request)
     except BrokerError as exc:
@@ -130,8 +147,8 @@ async def sync(engine,mapping,source,slave):
         store.execute("UPDATE mappings SET status='uncertain',error='Pending order confirmation missing' WHERE id=?",(mid,));return True
     slave_event(engine,slave,response.order,response.position if response.HasField('position') else None)
     if response.order.orderStatus==1 and not response.HasField('position'):
-        for field in ('stopLoss','takeProfit','relativeStopLoss','relativeTakeProfit'):
-            if request.HasField(field) and (not response.order.HasField(field) or getattr(request,field)!=getattr(response.order,field)):
+        for field in PRICES:
+            if price(request,field) is not None and price(request,field)!=price(response.order,field):
                 raise BrokerError('Pending order protection not confirmed')
     store.audit('Pending order copied: '+slave['name']+' · Master order #'+str(order.orderId))
     return True

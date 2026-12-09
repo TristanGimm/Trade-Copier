@@ -10,7 +10,7 @@ import time
 from decimal import Decimal, ROUND_FLOOR
 from . import store, oauth, safety, risk
 from . import pending as pending_orders
-from .transport import Connection, BrokerError, UncertainExecution, M, to_dict
+from .transport import Connection, BrokerError, UncertainExecution, M, to_dict, protection_price
 
 log=logging.getLogger('copier')
 
@@ -128,7 +128,7 @@ class Engine:
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,position_id) DO UPDATE SET
             volume=excluded.volume,side=excluded.side,price=excluded.price,sl=excluded.sl,tp=excluded.tp,label=excluded.label,
             updated=excluded.updated,status=excluded.status,symbol_id=excluded.symbol_id''',
-            (account['id'],pid,0 if closed else int(td['volume']),td['tradeSide'],d.get('price'),d.get('stopLoss'),d.get('takeProfit'),td.get('label',''),int(td.get('openTimestamp',0)),updated,'closed' if closed else 'open',int(td['symbolId'])))
+            (account['id'],pid,0 if closed else int(td['volume']),td['tradeSide'],d.get('price'),protection_price(p,'stopLoss'),protection_price(p,'takeProfit'),td.get('label',''),int(td.get('openTimestamp',0)),updated,'closed' if closed else 'open',int(td['symbolId'])))
         return True
     def update_master(self,account,p,allow_new=False):
         if p.positionStatus not in (1,2) or p.tradeData.symbolId!=account['symbol_id']:return
@@ -139,12 +139,16 @@ class Engine:
             else:return
         if old and old['closed'] and p.positionStatus==1:return
         closed=p.positionStatus!=1;volume=0 if closed else p.tradeData.volume
+        stop=protection_price(p,'stopLoss')
         eligible=old['eligible'] if old else int(allow_new and not closed and store.setting('paused')=='false' and self.trading_enabled() and time.time()*1000-stamp<=safety.policy()['max_signal_age']*1000)
+        # A signal without a stop loss is never copied; a take profit stays optional.
+        if not old and eligible and stop is None:
+            eligible=0;store.audit('Copy skipped: master position #'+str(pid)+' has no stop loss.')
         initial=max(volume,old['initial_volume'] if old else volume)
         store.execute('''INSERT INTO master_positions VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,position_id) DO UPDATE SET
             initial_volume=excluded.initial_volume,volume=excluded.volume,side=excluded.side,sl=excluded.sl,tp=excluded.tp,
             price=excluded.price,updated=excluded.updated,closed=excluded.closed''',
-            (account['id'],pid,initial,volume,p.tradeData.tradeSide,p.stopLoss if p.HasField('stopLoss') else None,p.takeProfit if p.HasField('takeProfit') else None,p.price,stamp,int(closed),eligible))
+            (account['id'],pid,initial,volume,p.tradeData.tradeSide,stop,protection_price(p,'takeProfit'),p.price,stamp,int(closed),eligible))
         if not old and eligible:
             for slave in store.copy_targets(account['role']):
                 if slave['id'] not in self.ready:
@@ -283,7 +287,7 @@ class Engine:
             else:self.dirty.add(mid)
             return
         if source['closed']:return
-        desired={k:position[k] if mapping[k+'_override'] else source[k] for k in ('sl','tp')}
+        desired=safety.desired_protection(mapping,position,source)
         if position['sl']!=desired['sl'] or position['tp']!=desired['tp']:
             request=M.ProtoOAAmendPositionSLTPReq(ctidTraderAccountId=slave['broker_id'],positionId=mapping['slave_position'],trailingStopLoss=False)
             # Omitted optional prices remove protection; always send the complete desired SL/TP pair.
@@ -312,7 +316,7 @@ class Engine:
         if previous and stamp<previous['updated']:return
         pending=store.one("SELECT 1 FROM commands WHERE mapping_id=? AND kind='amend' AND status IN ('sending','uncertain')",(m['id'],))
         if pending:return
-        values={k:getattr(p,field) if p.HasField(field) else None for k,field in [('sl','stopLoss'),('tp','takeProfit')]}
+        values={k:protection_price(p,field) for k,field in [('sl','stopLoss'),('tp','takeProfit')]}
         changed=[k for k in values if not m[k+'_override'] and values[k]!=m[k]]
         if changed:
             store.execute('UPDATE mappings SET '+','.join(k+'_override=1' for k in changed)+' WHERE id=?',(m['id'],))

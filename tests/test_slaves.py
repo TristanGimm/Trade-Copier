@@ -31,7 +31,7 @@ class SlaveTests(fixtures.EngineTests):
         self.source(fixtures.position(status=2,volume=0,stamp=int(time.time()*1000)+2000));await self.settle()
         self.assertEqual(self.conn.positions[201].positionStatus,2)
     async def test_missing_master_close_event_recovered_by_reconcile(self):
-        self.source(fixtures.position());await self.settle()
+        self.source(fixtures.position(sl=2990));await self.settle()
         # Broker master snapshot is empty; slave snapshot still contains its trade.
         original=self.conn.request
         async def request(req,**kwargs):
@@ -41,11 +41,11 @@ class SlaveTests(fixtures.EngineTests):
         await self.engine.reconcile(store.account('master'));await self.settle()
         self.assertEqual(self.conn.positions[201].positionStatus,2)
     async def test_master_closed_position_in_accepted_event_is_not_ignored(self):
-        self.source(fixtures.position());await self.settle()
+        self.source(fixtures.position(sl=2990));await self.settle()
         await self.event(M.ProtoOAExecutionEvent(ctidTraderAccountId=1,executionType=2,position=fixtures.position(status=2,volume=0,stamp=int(time.time()*1000)+2000)))
         self.assertEqual(self.conn.positions[201].positionStatus,2)
     async def test_partial_fill_of_full_close_closes_remaining_instead_of_marking_flat(self):
-        self.source(fixtures.position());await self.settle();original=self.conn.request;once=[True]
+        self.source(fixtures.position(sl=2990));await self.settle();original=self.conn.request;once=[True]
         async def request(req,**kwargs):
             if isinstance(req,M.ProtoOAClosePositionReq) and once[0]:
                 once[0]=False;req.volume//=2

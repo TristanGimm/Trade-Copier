@@ -25,14 +25,18 @@ for module in (M,C):
 def to_dict(message):
     return MessageToDict(message,preserving_proto_field_name=True,use_integers_for_enums=True)
 
+def protection_price(message,field):
+    """Broker 'no protection' arrives either as an absent field or as an explicit zero."""
+    return getattr(message,field) if message.HasField(field) and getattr(message,field)>0 else None
+
 def protection_confirmed(request,event):
     if not isinstance(request,M.ProtoOAAmendPositionSLTPReq) or not isinstance(event,M.ProtoOAExecutionEvent):return False
     if event.executionType not in (2,3,4,11) or event.errorCode or not event.HasField('position'):return False
     p=event.position
     if event.ctidTraderAccountId!=request.ctidTraderAccountId or p.positionId!=request.positionId or p.positionStatus!=1:return False
     for name in ('stopLoss','takeProfit'):
-        if request.HasField(name)!=p.HasField(name):return False
-        if request.HasField(name) and getattr(request,name)!=getattr(p,name):return False
+        # A missing take profit is valid protection state, not a pending change.
+        if protection_price(request,name)!=protection_price(p,name):return False
     return not p.trailingStopLoss if p.HasField('trailingStopLoss') else True
 
 def close_confirmed(request,event,target):

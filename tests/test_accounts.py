@@ -21,7 +21,7 @@ class AccountTests(fixtures.EngineTests):
         fixtures.add_account('new-master','master',99)
         self.assertIsNotNone(store.account('new-master'));self.assertIsNone(store.account('master'))
     async def test_open_broker_position_blocks_removal_then_retry_succeeds_when_flat(self):
-        self.source(fixtures.position());await self.settle();self.queue('slave')
+        self.source(fixtures.position(sl=2990));await self.settle();self.queue('slave')
         await self.engine.remove_accounts()
         self.assertEqual(store.one('SELECT * FROM account_removals')['status'],'blocked')
         self.assertIsNotNone(store.account('slave'))
@@ -40,7 +40,7 @@ class AccountTests(fixtures.EngineTests):
         self.assertIsNotNone(store.account('slave'))
         self.assertIn('pending orders',store.one('SELECT * FROM account_removals')['error'])
     async def test_uncertain_open_blocks_removal_even_when_snapshot_is_empty(self):
-        self.conn.failure=UncertainExecution('timeout');self.source(fixtures.position());await self.settle()
+        self.conn.failure=UncertainExecution('timeout');self.source(fixtures.position(sl=2990));await self.settle()
         self.conn.failure=None;self.queue('slave');await self.engine.remove_accounts()
         self.assertIsNotNone(store.account('slave'))
         self.assertIn('unconfirmed',store.one('SELECT * FROM account_removals')['error'])
@@ -49,7 +49,7 @@ class AccountTests(fixtures.EngineTests):
         self.assertIsNotNone(store.account('slave'))
         self.assertEqual(store.one('SELECT * FROM account_removals')['status'],'blocked')
     async def test_queued_removal_prevents_new_copy(self):
-        self.source(fixtures.position());self.queue('slave');await self.settle()
+        self.source(fixtures.position(sl=2990));self.queue('slave');await self.settle()
         self.assertFalse(any(isinstance(r,M.ProtoOANewOrderReq) for r in self.conn.requests))
     def test_legacy_activity_is_displayed_in_english(self):
         store.audit('cTrader verbunden: Old account')

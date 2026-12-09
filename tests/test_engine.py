@@ -31,6 +31,11 @@ class FakeConnection:
         self.clock+=100
         if isinstance(request,M.ProtoOANewOrderReq):
             p=position(201,request.volume,label=request.label,stamp=self.clock)
+            sign=1 if request.tradeSide==1 else -1
+            if request.HasField('relativeStopLoss') and request.relativeStopLoss:
+                p.stopLoss=p.price-sign*request.relativeStopLoss/100000
+            if request.HasField('relativeTakeProfit') and request.relativeTakeProfit:
+                p.takeProfit=p.price+sign*request.relativeTakeProfit/100000
             self.positions[p.positionId]=p
             if self.open_hook:await self.open_hook()
         elif isinstance(request,M.ProtoOAAmendPositionSLTPReq):
@@ -94,33 +99,35 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
     def source(self,p,allow=True):self.engine.update_master(store.account('master'),p,allow_new=allow)
     def mapping(self):return store.one('SELECT * FROM mappings')
     async def test_open_is_deduplicated_and_uses_symbol_lot_size(self):
-        p=position();self.source(p);self.source(p);await self.settle()
+        p=position(sl=2990);self.source(p);self.source(p);await self.settle()
         self.assertEqual(sum(isinstance(r,M.ProtoOANewOrderReq) for r in self.conn.requests),1)
         self.assertEqual(self.conn.requests[0].volume,2000);self.assertEqual(self.mapping()['status'],'active')
     async def test_sl_tp_change_and_removal(self):
-        self.source(position());await self.settle()
+        self.source(position(sl=2980));await self.settle()
         self.source(position(sl=2990,tp=3040,stamp=int(time.time()*1000)+1000));await self.settle()
         p=store.one('SELECT * FROM positions');self.assertEqual((p['sl'],p['tp']),(2990,3040))
         self.source(position(stamp=int(time.time()*1000)+2000));await self.settle()
         amend=self.conn.requests[-1];self.assertIsInstance(amend,M.ProtoOAAmendPositionSLTPReq)
-        self.assertFalse(amend.HasField('stopLoss'));self.assertFalse(amend.HasField('takeProfit'))
+        # The take profit is removed; the slave keeps its stop loss.
+        self.assertEqual(amend.stopLoss,2990);self.assertFalse(amend.HasField('takeProfit'))
+        self.assertEqual(store.one('SELECT * FROM positions')['sl'],2990)
     async def test_stop_moved_while_slave_open_in_flight(self):
         async def hook():self.source(position(sl=2993,tp=3050,stamp=int(time.time()*1000)+5000))
-        self.conn.open_hook=hook;self.source(position());await self.settle()
+        self.conn.open_hook=hook;self.source(position(sl=2990));await self.settle()
         p=store.one('SELECT * FROM positions');self.assertEqual((p['sl'],p['tp']),(2993,3050))
     async def test_partial_and_full_close_continue_while_paused(self):
-        self.source(position());await self.settle();store.execute("UPDATE settings SET value='true' WHERE key='paused'")
+        self.source(position(sl=2990));await self.settle();store.execute("UPDATE settings SET value='true' WHERE key='paused'")
         self.source(position(volume=5000,stamp=int(time.time()*1000)+1000));await self.settle()
         self.assertEqual(self.conn.positions[201].tradeData.volume,1000)
         self.source(position(volume=0,status=2,stamp=int(time.time()*1000)+2000));await self.settle()
         self.assertEqual(self.mapping()['status'],'closed');self.assertEqual(self.conn.positions[201].tradeData.volume,0)
     async def test_master_closes_while_slave_opens(self):
         async def hook():self.source(position(volume=0,status=2,stamp=int(time.time()*1000)+5000))
-        self.conn.open_hook=hook;self.source(position());await self.settle()
+        self.conn.open_hook=hook;self.source(position(sl=2990));await self.settle()
         self.assertEqual(self.mapping()['status'],'closed')
         self.assertEqual([type(r) for r in self.conn.requests],[M.ProtoOANewOrderReq,M.ProtoOAClosePositionReq])
     async def test_independent_slave_close_is_not_reopened(self):
-        self.source(position());await self.settle()
+        self.source(position(sl=2990));await self.settle()
         self.engine.save_position(store.account('slave'),position(201,0,status=2,stamp=int(time.time()*1000)+10000))
         self.source(position(sl=2990,stamp=int(time.time()*1000)+11000));await self.settle()
         self.assertEqual(len(self.conn.requests),1);self.assertEqual(self.mapping()['status'],'closed')
@@ -132,11 +139,11 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.source(position(),allow=False);self.source(position(sl=2990));await self.settle()
         self.assertFalse(self.conn.requests)
     async def test_tiny_partial_close_keeps_minimum_until_master_closed(self):
-        self.source(position());await self.settle()
+        self.source(position(sl=2990));await self.settle()
         self.source(position(volume=1,stamp=int(time.time()*1000)+1000));await self.settle()
         self.assertEqual(self.conn.positions[201].tradeData.volume,100)
     async def test_uncertain_open_never_blindly_retried(self):
-        self.conn.failure=UncertainExecution('timeout');self.source(position());await self.settle()
+        self.conn.failure=UncertainExecution('timeout');self.source(position(sl=2990));await self.settle()
         self.assertEqual(self.mapping()['status'],'uncertain')
         self.conn.failure=None;self.source(position(sl=2990));await self.settle();self.assertEqual(len(self.conn.requests),1)
         self.conn.positions[201]=position(201,2000,label=self.mapping()['label'])
@@ -145,7 +152,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(isinstance(r,M.ProtoOANewOrderReq) for r in self.conn.requests),1)
         self.assertEqual(self.mapping()['status'],'active')
     async def test_recovery_does_not_rescale_an_already_reduced_slave(self):
-        self.conn.failure=UncertainExecution('timeout');self.source(position());await self.settle()
+        self.conn.failure=UncertainExecution('timeout');self.source(position(sl=2990));await self.settle()
         self.conn.failure=None
         self.conn.positions[201]=position(201,1000,label=self.mapping()['label'])
         self.source(position(volume=5000,stamp=int(time.time()*1000)+1000));await self.settle()
@@ -154,16 +161,16 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.conn.positions[201].tradeData.volume,1000)
         self.assertFalse(any(isinstance(r,M.ProtoOAClosePositionReq) for r in self.conn.requests))
     async def test_broker_rejection_is_recorded_and_not_retried(self):
-        self.conn.failure=BrokerError('NO_MONEY');self.source(position());await self.settle()
+        self.conn.failure=BrokerError('NO_MONEY');self.source(position(sl=2990));await self.settle()
         self.assertEqual(self.mapping()['status'],'failed');self.assertEqual(store.one('SELECT * FROM commands')['status'],'rejected')
         self.source(position(sl=2990));await self.settle();self.assertEqual(len(self.conn.requests),1)
     async def test_pending_position_is_not_a_trade(self):
         self.source(position(status=3));await self.settle()
         self.assertFalse(store.rows('SELECT * FROM master_positions'))
-        self.source(position());await self.settle();self.assertEqual(len(self.conn.requests),1)
+        self.source(position(sl=2990));await self.settle();self.assertEqual(len(self.conn.requests),1)
     async def test_pending_fill_with_old_creation_time_is_copied(self):
         consumer=asyncio.create_task(self.engine.consume())
-        p=position();p.tradeData.openTimestamp=1
+        p=position(sl=2990);p.tradeData.openTimestamp=1
         event=M.ProtoOAExecutionEvent(ctidTraderAccountId=1,executionType=3,position=p)
         self.engine.event('live',event);await self.engine.events.join();await self.settle()
         consumer.cancel();await asyncio.gather(consumer,return_exceptions=True)

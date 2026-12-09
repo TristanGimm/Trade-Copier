@@ -96,6 +96,10 @@ def init():
             if name not in columns:c.execute('ALTER TABLE mappings ADD COLUMN '+name+' INTEGER NOT NULL DEFAULT 0')
         for name in ('master_order','slave_order'):
             if name not in columns:c.execute('ALTER TABLE mappings ADD COLUMN '+name+' INTEGER')
+        # Brokers may report removed protection as 0 rather than an absent field.
+        for table in ('positions','master_positions','mappings'):
+            for column in ('sl','tp'):
+                c.execute('UPDATE '+table+' SET '+column+'=NULL WHERE '+column+'=0')
         c.execute('''CREATE TABLE IF NOT EXISTS master_orders(
             account_id TEXT,order_id INTEGER,payload BLOB,status INTEGER,updated INTEGER,
             PRIMARY KEY(account_id,order_id))''')
