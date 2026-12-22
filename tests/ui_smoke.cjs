@@ -41,6 +41,8 @@ async function until(test,label){for(let i=0;i<200;i++){if(test())return;await d
   assert.equal(seed.status,0,seed.stderr);
   click('#refresh');await until(()=>document.querySelector('#toast').textContent==='Workspace refreshed.','settings refresh');
   click('.nav[data-page="rules"]');await until(()=>document.querySelector('[data-rule="slave"]'),'slave form');
+  assert.ok(document.querySelector('#safety-policy [name="copy_without_stop_loss"]').checked);
+  assert.ok(document.body.textContent.includes('Copy entries without stop loss'));
   document.querySelector('[name="lots"]').value='0.35';submit('[data-rule="slave"]');await until(()=>document.querySelector('#toast').textContent==='Copy rule saved.','rule saved');
   click('#pause');await until(()=>document.body.textContent.includes('NEW COPIES ACTIVE'),'copier activated');
   click('.nav[data-page="overview"]');assert.ok(document.body.textContent.includes('10,100.00'));

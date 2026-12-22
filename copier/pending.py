@@ -40,12 +40,13 @@ def master_event(engine,account,order,position=None,allow_new=False):
     side=order.tradeData.tradeSide;sign=1 if side==1 else -1
     sl=protection_price(order,'stopLoss') or (price-sign*order.relativeStopLoss/100000 if order.HasField('relativeStopLoss') and order.relativeStopLoss else None)
     tp=protection_price(order,'takeProfit') or (price+sign*order.relativeTakeProfit/100000 if order.HasField('relativeTakeProfit') and order.relativeTakeProfit else None)
+    copy_unprotected=safety.policy()['copy_without_stop_loss']
     store.execute('''INSERT INTO master_positions VALUES(?,?,?,?,?,?,?,?,?,0,?)
         ON CONFLICT(account_id,position_id) DO UPDATE SET volume=excluded.volume,sl=excluded.sl,tp=excluded.tp,price=excluded.price,updated=excluded.updated''',
-        (aid,-oid,order.tradeData.volume,order.tradeData.volume,side,sl,tp,price,stamp,int(sl is not None)))
+        (aid,-oid,order.tradeData.volume,order.tradeData.volume,side,sl,tp,price,stamp,int(sl is not None or copy_unprotected)))
     fresh=allow_new and not old and store.setting('paused')=='false' and engine.trading_enabled() and time.time()*1000-stamp<=safety.policy()['max_signal_age']*1000
-    # A pending order without a stop loss is never copied; a take profit stays optional.
-    if fresh and sl is None:
+    # A pending order without a stop loss is copied only when enabled; a take profit stays optional.
+    if fresh and sl is None and not copy_unprotected:
         fresh=False;store.audit('Copy skipped: master order #'+str(oid)+' has no stop loss.')
     if fresh:
         from .engine import lots_to_volume

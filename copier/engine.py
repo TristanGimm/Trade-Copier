@@ -141,8 +141,8 @@ class Engine:
         closed=p.positionStatus!=1;volume=0 if closed else p.tradeData.volume
         stop=protection_price(p,'stopLoss')
         eligible=old['eligible'] if old else int(allow_new and not closed and store.setting('paused')=='false' and self.trading_enabled() and time.time()*1000-stamp<=safety.policy()['max_signal_age']*1000)
-        # A signal without a stop loss is never copied; a take profit stays optional.
-        if not old and eligible and stop is None:
+        # A take profit stays optional; a missing stop loss is copied only when enabled.
+        if not old and eligible and stop is None and not safety.policy()['copy_without_stop_loss']:
             eligible=0;store.audit('Copy skipped: master position #'+str(pid)+' has no stop loss.')
         initial=max(volume,old['initial_volume'] if old else volume)
         store.execute('''INSERT INTO master_positions VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,position_id) DO UPDATE SET

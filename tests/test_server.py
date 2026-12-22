@@ -66,7 +66,11 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.request('/api/safety/reset',{},cookie,csrf)[0],200)
         self.assertEqual(store.setting('paused'),'true')
         self.assertEqual(self.request('/api/safety/policy',{'max_entries':0},cookie,csrf)[0],400)
+        self.assertEqual(self.request('/api/safety/policy',{'copy_without_stop_loss':'yes'},cookie,csrf)[0],400)
         self.assertEqual(self.request('/api/safety/policy',{'max_entries':2},cookie,csrf)[0],200)
+        self.assertIs(self.request('/api/state',cookie=cookie)[1]['safety']['policy']['copy_without_stop_loss'],True)
+        self.assertEqual(self.request('/api/safety/policy',{'copy_without_stop_loss':False},cookie,csrf)[0],200)
+        self.assertFalse(self.request('/api/state',cookie=cookie)[1]['safety']['policy']['copy_without_stop_loss'])
         loss={'id':'live:2','initial_balance':10000,'max_loss':1000,'daily_loss':500,'warning_pct':20,'day_balance':10000}
         self.assertEqual(self.request('/api/risk',loss,cookie,'bad')[0],403)
         self.assertEqual(self.request('/api/risk',{**loss,'id':'live:1'},cookie,csrf)[0],400)

@@ -7,7 +7,8 @@ from . import store
 from .transport import M, BrokerError, UncertainExecution
 
 DEFAULTS={'max_entries':3,'entry_window':10,'max_positions':5,'max_signal_age':5,
-          'protection_timeout':5,'unprotected_timeout':30,'disconnect_timeout':10}
+          'protection_timeout':5,'unprotected_timeout':30,'disconnect_timeout':10,
+          'copy_without_stop_loss':True}
 
 def policy():
     return {**DEFAULTS,**json.loads(store.setting('safety_policy','{}'))}
@@ -28,8 +29,8 @@ def guard(mapping):
     source=store.one('SELECT * FROM master_positions WHERE account_id=? AND position_id=?',(mapping['master_account'],mapping['master_position']))
     if not source or source['closed'] or time.time()-mapping['created']>policy()['max_signal_age']:
         raise EntryBlocked('Signal closed or too old')
-    # A copied entry always carries a stop loss.
-    if source['sl'] is None:raise EntryBlocked('Master position has no stop loss')
+    # Immediate unprotected copies are allowed only while the operator enables them.
+    if source['sl'] is None and not policy()['copy_without_stop_loss']:raise EntryBlocked('Master position has no stop loss')
     a=store.account(mapping['slave_account'])
     if store.one("SELECT 1 FROM account_removals WHERE account_id IN (?,?) AND status='queued'",(mapping['master_account'],mapping['slave_account'])):raise EntryBlocked('Account removal is pending')
     if not a or not a['enabled']:raise EntryBlocked('Slave disabled')

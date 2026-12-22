@@ -1,3 +1,4 @@
+import json
 import time
 import test_engine as fixtures
 from copier import store,pending
@@ -52,6 +53,19 @@ class PendingTests(fixtures.EngineTests):
         self.master_order(order(status=5,stamp=int(time.time()*1000)+2000));await self.settle()
         self.assertEqual(self.mapping()['status'],'closed');self.assertEqual(self.orders[601].orderStatus,5)
         self.assertNotEqual(store.setting('safety_latched'),'true')
+    async def test_pending_order_without_stop_loss_is_copied_when_allowed(self):
+        self.master_order(order(sl=None,tp=None));await self.settle()
+        self.assertEqual(self.mapping()['slave_order'],601)
+        req=next(r for r in self.conn.requests if isinstance(r,M.ProtoOANewOrderReq))
+        self.assertFalse(req.HasField('stopLoss'))
+        self.assertFalse(req.HasField('takeProfit'))
+
+    async def test_pending_order_without_stop_loss_skipped_when_rule_disabled(self):
+        store.execute("INSERT OR REPLACE INTO settings VALUES('safety_policy',?)",(json.dumps({'copy_without_stop_loss':False}),))
+        self.master_order(order(sl=None,tp=None));await self.settle()
+        self.assertIsNone(self.mapping())
+        self.assertFalse([r for r in self.conn.requests if isinstance(r,M.ProtoOANewOrderReq)])
+
     async def test_master_fill_adopts_mapping_without_market_duplicate(self):
         self.master_order(order());await self.settle()
         o=order(status=2,stamp=int(time.time()*1000)+1000);o.positionId=101;o.executedVolume=10000

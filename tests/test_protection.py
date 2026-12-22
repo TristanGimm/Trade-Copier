@@ -1,4 +1,6 @@
-"""A missing take profit is a valid trade; a missing stop loss is not copied."""
+"""A missing take profit is valid; unprotected entries follow the copy policy and SL deadline."""
+import asyncio
+import json
 import time
 import unittest
 import test_engine as fixtures
@@ -37,11 +39,49 @@ class ProtectionTests(fixtures.EngineTests):
         for task in watchdog.tasks.values(): await task
         return watchdog
 
-    async def test_entry_without_stop_loss_is_not_copied(self):
+    async def test_entry_without_stop_loss_is_copied_immediately(self):
+        self.source(position()); await self.settle()
+        self.assertEqual(self.mapping()['status'],'active')
+        self.assertIsNone(store.one('SELECT * FROM positions')['sl'])
+        self.assertEqual(sum(isinstance(r,M.ProtoOANewOrderReq) for r in self.conn.requests),1)
+        self.assertFalse(any('no stop loss' in a['event'] for a in store.rows('SELECT * FROM audit')))
+
+    async def test_entry_without_stop_loss_is_skipped_when_rule_disabled(self):
+        store.execute("INSERT OR REPLACE INTO settings VALUES('safety_policy',?)",(json.dumps({'copy_without_stop_loss':False}),))
         self.source(position()); await self.settle()
         self.assertFalse(store.rows('SELECT * FROM mappings'))
-        self.assertFalse([r for r in self.conn.requests if isinstance(r, M.ProtoOANewOrderReq)])
+        self.assertFalse([r for r in self.conn.requests if isinstance(r,M.ProtoOANewOrderReq)])
         self.assertTrue(any('no stop loss' in a['event'] for a in store.rows('SELECT * FROM audit')))
+
+    async def test_stop_loss_set_after_entry_is_synchronized(self):
+        self.source(position()); await self.settle()
+        self.assertIsNone(store.one('SELECT * FROM positions')['sl'])
+        self.source(position(sl=2990,stamp=int(time.time()*1000)+1000)); await self.settle()
+        self.assertEqual(store.one('SELECT * FROM positions')['sl'],2990)
+        self.assertEqual(self.mapping()['sl'],2990)
+
+    async def test_unprotected_entry_closes_after_deadline(self):
+        store.execute("INSERT OR REPLACE INTO settings VALUES('safety_policy',?)",(json.dumps({'unprotected_timeout':15}),))
+        self.source(position()); await self.settle()
+        w=safety.Watchdog(self.engine); await w.tick()
+        key=(self.mapping()['id'],'unprotected')
+        w.since[key]=time.monotonic()-16
+        await w.tick()
+        await asyncio.gather(*w.tasks.values())
+        self.assertEqual(self.conn.positions[201].positionStatus,2)
+        self.assertEqual(store.setting('safety_latched'),'true')
+
+    async def test_unprotected_timer_clears_when_stop_loss_arrives(self):
+        store.execute("INSERT OR REPLACE INTO settings VALUES('safety_policy',?)",(json.dumps({'unprotected_timeout':15}),))
+        self.source(position()); await self.settle()
+        w=safety.Watchdog(self.engine); await w.tick()
+        key=(self.mapping()['id'],'unprotected')
+        self.assertTrue(store.one('SELECT 1 FROM safety_timers WHERE id=?',(json.dumps(key),)))
+        self.source(position(sl=2990,stamp=int(time.time()*1000)+1000)); await self.settle()
+        w.since[key]=time.monotonic()-16
+        await w.tick(); await asyncio.gather(*w.tasks.values())
+        self.assertEqual(self.conn.positions[201].positionStatus,1)
+        self.assertFalse(store.rows('SELECT * FROM liquidations'))
 
     async def test_absent_take_profit_is_copied_and_synchronized(self):
         self.source(position(sl=2990.005)); await self.settle()
@@ -82,10 +122,10 @@ class ProtectionTests(fixtures.EngineTests):
         await watchdog.tick()
         self.assertFalse(store.rows('SELECT * FROM liquidations'))
 
-    async def test_entry_without_stop_loss_audits_the_skipped_relay_hop(self):
+    async def test_entry_without_stop_loss_marks_master_position_eligible(self):
         self.source(position(tp=3040)); await self.settle()
-        self.assertFalse(store.rows('SELECT * FROM master_positions WHERE eligible=1'))
-        self.assertFalse([r for r in self.conn.requests if isinstance(r, M.ProtoOANewOrderReq)])
+        self.assertTrue(store.one('SELECT * FROM master_positions WHERE eligible=1'))
+        self.assertEqual(self.mapping()['status'],'active')
 
 def request(tp=None,sl=None):
     message=M.ProtoOAAmendPositionSLTPReq(ctidTraderAccountId=2,positionId=123,trailingStopLoss=False)

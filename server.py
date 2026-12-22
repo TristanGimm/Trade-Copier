@@ -215,7 +215,9 @@ class Handler(SimpleHTTPRequestHandler):
                     values={}
                     for key,default in DEFAULTS.items():
                         value=body.get(key,default)
-                        if isinstance(value,bool) or not isinstance(value,int) or not limits[key][0]<=value<=limits[key][1]:raise ValueError('Invalid protection rule: '+key)
+                        if key=='copy_without_stop_loss':
+                            if not isinstance(value,bool):raise ValueError('Invalid protection rule: '+key)
+                        elif isinstance(value,bool) or not isinstance(value,int) or not limits[key][0]<=value<=limits[key][1]:raise ValueError('Invalid protection rule: '+key)
                         values[key]=value
                     c.execute("INSERT OR REPLACE INTO settings VALUES('safety_policy',?)",(json.dumps(values),))
                     event='Protection rules updated.'
