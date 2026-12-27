@@ -108,7 +108,8 @@ def init():
         # the first per-instrument rule. Additional instruments can be added
         # per account without touching other instruments or open mappings.
         c.execute('''INSERT OR IGNORE INTO account_instruments(account_id,instrument,symbol_name,symbol_id,symbol_json,lots,enabled)
-            SELECT id,'XAUUSD',symbol_name,symbol_id,symbol_json,lots,1 FROM accounts''')
+            SELECT a.id,'XAUUSD',a.symbol_name,a.symbol_id,a.symbol_json,a.lots,1 FROM accounts a
+            WHERE NOT EXISTS (SELECT 1 FROM account_instruments ai WHERE ai.account_id=a.id)''')
         for name in ('protection_initialized','sl_override','tp_override'):
             if name not in columns:c.execute('ALTER TABLE mappings ADD COLUMN '+name+' INTEGER NOT NULL DEFAULT 0')
         for name in ('master_order','slave_order'):

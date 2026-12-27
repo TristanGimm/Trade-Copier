@@ -109,6 +109,19 @@ class LegacyMigrationTests(unittest.TestCase):
             finally:
                 store.DB=previous
 
+    def test_removed_instrument_is_not_recreated_by_migration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            previous=store.DB
+            try:
+                store.DB=directory+'/copier.db';store.init();fixtures.add_account('slave-x','slave',2)
+                store.execute("DELETE FROM account_instruments WHERE account_id='slave-x' AND instrument='XAUUSD'")
+                store.execute("INSERT INTO account_instruments(account_id,instrument,symbol_name,lots,enabled) VALUES('slave-x','NAS100','US100.cash',0.5,1)")
+                store.init()
+                self.assertIsNone(store.instrument_rule('slave-x','XAUUSD'))
+                self.assertIsNotNone(store.instrument_rule('slave-x','NAS100'))
+            finally:
+                store.DB=previous
+
 
 for name in list(fixtures.EngineTests.__dict__):
     if name.startswith('test_') and name not in InstrumentCopyTests.__dict__:setattr(InstrumentCopyTests,name,None)
