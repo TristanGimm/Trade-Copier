@@ -2,7 +2,7 @@
 import json
 import secrets
 import time
-from . import store, safety
+from . import store, safety, instruments
 from .transport import M, BrokerError, protection_price
 from .protocol import OpenApiModelMessages_pb2 as Model
 
@@ -20,7 +20,10 @@ def value(source,field):
     return raw if raw else None
 
 def master_event(engine,account,order,position=None,allow_new=False):
-    if order.orderType not in (2,3,6) or order.closingOrder or order.tradeData.symbolId!=account['symbol_id']:return
+    if order.orderType not in (2,3,6) or order.closingOrder:return
+    rule=store.instrument_for_symbol(account['id'],order.tradeData.symbolId)
+    if not rule:return
+    instrument=rule['instrument']
     aid=account['id'];oid=order.orderId;stamp=order.utcLastUpdateTimestamp or order.tradeData.openTimestamp
     old=store.one('SELECT * FROM master_orders WHERE account_id=? AND order_id=?',(aid,oid))
     if old and stamp<old['updated']:return
@@ -41,9 +44,9 @@ def master_event(engine,account,order,position=None,allow_new=False):
     sl=protection_price(order,'stopLoss') or (price-sign*order.relativeStopLoss/100000 if order.HasField('relativeStopLoss') and order.relativeStopLoss else None)
     tp=protection_price(order,'takeProfit') or (price+sign*order.relativeTakeProfit/100000 if order.HasField('relativeTakeProfit') and order.relativeTakeProfit else None)
     copy_unprotected=safety.policy()['copy_without_stop_loss']
-    store.execute('''INSERT INTO master_positions VALUES(?,?,?,?,?,?,?,?,?,0,?)
-        ON CONFLICT(account_id,position_id) DO UPDATE SET volume=excluded.volume,sl=excluded.sl,tp=excluded.tp,price=excluded.price,updated=excluded.updated''',
-        (aid,-oid,order.tradeData.volume,order.tradeData.volume,side,sl,tp,price,stamp,int(sl is not None or copy_unprotected)))
+    store.execute('''INSERT INTO master_positions(account_id,position_id,initial_volume,volume,side,sl,tp,price,updated,closed,eligible,instrument) VALUES(?,?,?,?,?,?,?,?,?,0,?,?)
+        ON CONFLICT(account_id,position_id) DO UPDATE SET volume=excluded.volume,sl=excluded.sl,tp=excluded.tp,price=excluded.price,updated=excluded.updated,instrument=excluded.instrument''',
+        (aid,-oid,order.tradeData.volume,order.tradeData.volume,side,sl,tp,price,stamp,int(sl is not None or copy_unprotected),instrument))
     fresh=allow_new and not old and store.setting('paused')=='false' and engine.trading_enabled() and time.time()*1000-stamp<=safety.policy()['max_signal_age']*1000
     # A pending order without a stop loss is copied only when enabled; a take profit stays optional.
     if fresh and sl is None and not copy_unprotected:
@@ -52,10 +55,14 @@ def master_event(engine,account,order,position=None,allow_new=False):
         from .engine import lots_to_volume
         for slave in store.copy_targets(account['role']):
             if slave['id'] not in engine.ready:continue
-            volume=lots_to_volume(slave['lots'],json.loads(slave['symbol_json']))
+            target=store.instrument_rule(slave['id'],instrument)
+            if not target or not target['enabled'] or not target['symbol_json'] or target['symbol_id'] is None:
+                store.audit('Copy skipped: '+slave['name']+' has no enabled '+instruments.display(instrument)+' copy rule.');continue
+            try:volume=lots_to_volume(target['lots'],json.loads(target['symbol_json']))
+            except ValueError as exc:store.audit(slave['name']+': '+str(exc));continue
             mid=secrets.token_hex(12)
-            store.execute('''INSERT OR IGNORE INTO mappings(id,master_account,master_position,master_order,slave_account,initial_master,initial_slave,label,status,created)
-                VALUES(?,?,?,?,?,?,?,?,?,?)''',(mid,aid,-oid,oid,slave['id'],order.tradeData.volume,volume,'gimm:'+mid,'pending',time.time()))
+            store.execute('''INSERT OR IGNORE INTO mappings(id,master_account,master_position,master_order,slave_account,initial_master,initial_slave,label,status,created,instrument)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(mid,aid,-oid,oid,slave['id'],order.tradeData.volume,volume,'gimm:'+mid,'pending',time.time(),instrument))
     for m in store.rows("SELECT id FROM mappings WHERE master_account=? AND master_order=? AND status NOT IN ('closed','failed')",(aid,oid)):engine.schedule(m['id'])
 
 def slave_event(engine,account,order,position=None):
@@ -136,7 +143,9 @@ async def sync(engine,mapping,source,slave):
         return True
     if source['closed'] or mapping['master_position']>0 or store.setting('paused')!='false' or not slave['enabled']:
         store.execute("UPDATE mappings SET status='closed',error='Pending entry no longer eligible' WHERE id=?",(mid,));return True
-    request=M.ProtoOANewOrderReq(ctidTraderAccountId=slave['broker_id'],symbolId=slave['symbol_id'],orderType=order.orderType,tradeSide=order.tradeData.tradeSide,volume=mapping['initial_slave'],label=mapping['label'],clientOrderId=mid,timeInForce=order.timeInForce if order.HasField('timeInForce') else 2,trailingStopLoss=False)
+    target=store.instrument_rule(slave['id'],mapping['instrument'])
+    if not target or target['symbol_id'] is None:raise ValueError('Broker symbol metadata missing for '+instruments.display(mapping['instrument'])+' on '+slave['name']+'.')
+    request=M.ProtoOANewOrderReq(ctidTraderAccountId=slave['broker_id'],symbolId=target['symbol_id'],orderType=order.orderType,tradeSide=order.tradeData.tradeSide,volume=mapping['initial_slave'],label=mapping['label'],clientOrderId=mid,timeInForce=order.timeInForce if order.HasField('timeInForce') else 2,trailingStopLoss=False)
     for field in FIELDS:
         desired=price(order,field)
         if desired is not None:setattr(request,field,desired)
@@ -165,9 +174,11 @@ async def reconcile(engine,account,snapshot,connection):
             master_event(engine,account,details.order,positions.get(details.order.positionId))
             if details.order.orderStatus==2 and details.order.positionId not in positions:
                 pid=details.order.positionId
-                store.execute('''INSERT INTO master_positions VALUES(?,?,?,?,?,?,?,?,?,1,0)
-                    ON CONFLICT(account_id,position_id) DO UPDATE SET closed=1,volume=0''',
-                    (account['id'],pid,details.order.tradeData.volume,0,details.order.tradeData.tradeSide,None,None,details.order.executionPrice,details.order.utcLastUpdateTimestamp))
+                rule=store.instrument_for_symbol(account['id'],details.order.tradeData.symbolId)
+                if rule:
+                    store.execute('''INSERT INTO master_positions(account_id,position_id,initial_volume,volume,side,sl,tp,price,updated,closed,eligible,instrument) VALUES(?,?,?,?,?,?,?,?,?,1,0,?)
+                        ON CONFLICT(account_id,position_id) DO UPDATE SET closed=1,volume=0''',
+                        (account['id'],pid,details.order.tradeData.volume,0,details.order.tradeData.tradeSide,None,None,details.order.executionPrice,details.order.utcLastUpdateTimestamp,rule['instrument']))
                 for m in store.rows('SELECT id FROM mappings WHERE master_account=? AND master_position=?',(account['id'],pid)):engine.schedule(m['id'])
     if account['role'] in ('master','slave'):
         for order in snapshot.order:slave_event(engine,account,order)

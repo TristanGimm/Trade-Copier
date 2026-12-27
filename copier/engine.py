@@ -8,7 +8,7 @@ import secrets
 import signal
 import time
 from decimal import Decimal, ROUND_FLOOR
-from . import store, oauth, safety, risk
+from . import store, oauth, safety, risk, instruments
 from . import pending as pending_orders
 from .transport import Connection, BrokerError, UncertainExecution, M, to_dict, protection_price
 
@@ -98,19 +98,33 @@ class Engine:
         currency=next((a.name for a in assets.asset if a.assetId==trader.depositAssetId),None)
         if not currency:raise ValueError('Could not determine account currency.')
         symbols=await connection.request(M.ProtoOASymbolsListReq(ctidTraderAccountId=account['broker_id']))
-        normalize=lambda x:x.upper().replace('/','').replace(' ','')
-        match=[s for s in symbols.symbol if normalize(s.symbolName)==normalize(account['symbol_name'])]
-        if len(match)!=1:raise ValueError('XAU/USD symbol is ambiguous or missing. Enter the exact broker symbol in account settings.')
-        # Check semantic asset pair, not just an arbitrary editable symbol name.
+        configured=store.account_instruments(aid)
+        if not configured:raise ValueError('No instruments are configured for this account.')
         asset_names={a.assetId:a.name.upper() for a in assets.asset}
-        light=match[0]
-        if asset_names.get(light.baseAssetId)!='XAU' or asset_names.get(light.quoteAssetId)!='USD':
-            raise ValueError('The selected symbol is not XAU/USD.')
-        symbol=(await connection.request(M.ProtoOASymbolByIdReq(ctidTraderAccountId=account['broker_id'],symbolId=[light.symbolId]))).symbol[0]
-        if account['role']=='slave' or (account['role']=='master' and store.one("SELECT 1 FROM accounts WHERE role='overlord'")):
-            lots_to_volume(account['lots'],to_dict(symbol))
+        normalize=instruments.normalize
+        matched={}
+        for row in configured:
+            match=[s for s in symbols.symbol if normalize(s.symbolName)==normalize(row['symbol_name'])]
+            if len(match)!=1:
+                raise ValueError(row['instrument']+' broker symbol '+row['symbol_name']+' is ambiguous or missing. Enter the exact broker symbol in account settings.')
+            # Check the semantic instrument, not just an arbitrarily editable symbol name.
+            light=match[0]
+            problem=instruments.validate(row['instrument'],light,asset_names)
+            if problem:raise ValueError(problem+' Selected symbol: '+row['symbol_name'])
+            matched[row['instrument']]=light
+        full=(await connection.request(M.ProtoOASymbolByIdReq(ctidTraderAccountId=account['broker_id'],symbolId=[light.symbolId for light in matched.values()]))).symbol
+        by_id={symbol.symbolId:symbol for symbol in full}
+        resolved={}
+        is_target=account['role']=='slave' or (account['role']=='master' and store.one("SELECT 1 FROM accounts WHERE role='overlord'"))
+        for row in configured:
+            light=matched[row['instrument']];symbol=by_id.get(light.symbolId)
+            if not symbol:raise ValueError('Broker symbol metadata missing for '+row['symbol_name']+'.')
+            if is_target:lots_to_volume(row['lots'],to_dict(symbol))
+            resolved[row['instrument']]=symbol
+            store.execute('UPDATE account_instruments SET symbol_id=?,symbol_json=? WHERE account_id=? AND instrument=?',(symbol.symbolId,json.dumps(to_dict(symbol)),aid,row['instrument']))
+        primary=resolved.get('XAUUSD') or resolved[configured[0]['instrument']]
         digits=trader.moneyDigits if trader.HasField('moneyDigits') else 2
-        store.execute("UPDATE accounts SET currency=?,balance=?,symbol_id=?,symbol_json=?,account_type=?,status='connected',error=NULL WHERE id=?",(currency,trader.balance/(10**digits),symbol.symbolId,json.dumps(to_dict(symbol)),trader.accountType,aid))
+        store.execute("UPDATE accounts SET currency=?,balance=?,symbol_id=?,symbol_json=?,account_type=?,status='connected',error=NULL WHERE id=?",(currency,trader.balance/(10**digits),primary.symbolId,json.dumps(to_dict(primary)),trader.accountType,aid))
         self.authenticated[aid]=access
         await self.reconcile(store.account(aid),connection)
         self.ready.add(aid)
@@ -131,7 +145,10 @@ class Engine:
             (account['id'],pid,0 if closed else int(td['volume']),td['tradeSide'],d.get('price'),protection_price(p,'stopLoss'),protection_price(p,'takeProfit'),td.get('label',''),int(td.get('openTimestamp',0)),updated,'closed' if closed else 'open',int(td['symbolId'])))
         return True
     def update_master(self,account,p,allow_new=False):
-        if p.positionStatus not in (1,2) or p.tradeData.symbolId!=account['symbol_id']:return
+        if p.positionStatus not in (1,2):return
+        rule=store.instrument_for_symbol(account['id'],p.tradeData.symbolId)
+        if not rule:return
+        instrument=rule['instrument']
         pid=p.positionId;old=store.one('SELECT * FROM master_positions WHERE account_id=? AND position_id=?',(account['id'],pid))
         stamp=p.utcLastUpdateTimestamp or p.tradeData.openTimestamp
         if old and stamp<old['updated']:
@@ -145,19 +162,25 @@ class Engine:
         if not old and eligible and stop is None and not safety.policy()['copy_without_stop_loss']:
             eligible=0;store.audit('Copy skipped: master position #'+str(pid)+' has no stop loss.')
         initial=max(volume,old['initial_volume'] if old else volume)
-        store.execute('''INSERT INTO master_positions VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,position_id) DO UPDATE SET
+        store.execute('''INSERT INTO master_positions(account_id,position_id,initial_volume,volume,side,sl,tp,price,updated,closed,eligible,instrument)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account_id,position_id) DO UPDATE SET
             initial_volume=excluded.initial_volume,volume=excluded.volume,side=excluded.side,sl=excluded.sl,tp=excluded.tp,
-            price=excluded.price,updated=excluded.updated,closed=excluded.closed''',
-            (account['id'],pid,initial,volume,p.tradeData.tradeSide,stop,protection_price(p,'takeProfit'),p.price,stamp,int(closed),eligible))
+            price=excluded.price,updated=excluded.updated,closed=excluded.closed,instrument=excluded.instrument''',
+            (account['id'],pid,initial,volume,p.tradeData.tradeSide,stop,protection_price(p,'takeProfit'),p.price,stamp,int(closed),eligible,instrument))
         if not old and eligible:
             for slave in store.copy_targets(account['role']):
                 if slave['id'] not in self.ready:
                     store.audit('Copy skipped: '+slave['name']+' is not synchronized.');continue
-                try:volume_f=lots_to_volume(slave['lots'],json.loads(slave['symbol_json']))
+                target=store.instrument_rule(slave['id'],instrument)
+                if not target or not target['enabled']:
+                    store.audit('Copy skipped: '+slave['name']+' has no enabled '+instruments.label(instrument)+' copy rule.');continue
+                if not target['symbol_json'] or target['symbol_id'] is None:
+                    store.audit('Copy skipped: '+slave['name']+' is missing broker symbol data for '+instruments.display(instrument)+'.');continue
+                try:volume_f=lots_to_volume(target['lots'],json.loads(target['symbol_json']))
                 except ValueError as exc:store.audit(slave['name']+': '+str(exc));continue
                 mid=secrets.token_hex(12);label='gimm:'+mid
-                store.execute('''INSERT OR IGNORE INTO mappings(id,master_account,master_position,slave_account,initial_master,initial_slave,label,status,created)
-                    VALUES(?,?,?,?,?,?,?,?,?)''',(mid,account['id'],pid,slave['id'],initial,volume_f,label,'pending',time.time()))
+                store.execute('''INSERT OR IGNORE INTO mappings(id,master_account,master_position,slave_account,initial_master,initial_slave,label,status,created,instrument)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)''',(mid,account['id'],pid,slave['id'],initial,volume_f,label,'pending',time.time(),instrument))
         store.execute('UPDATE mappings SET initial_master=MAX(initial_master,?) WHERE master_account=? AND master_position=?',(initial,account['id'],pid))
         for mapping in store.rows("SELECT id FROM mappings WHERE master_account=? AND master_position=? AND status NOT IN ('closed','failed')",(account['id'],pid)):
             self.schedule(mapping['id'])
@@ -226,6 +249,11 @@ class Engine:
             raise UncertainExecution('Uncertain broker command') from None
         store.execute("UPDATE commands SET status='confirmed',completed=? WHERE id=?",(time.time(),command_id))
         return response
+    def slave_rule(self,slave,mapping):
+        rule=store.instrument_rule(slave['id'],mapping['instrument'])
+        if not rule or rule['symbol_id'] is None or not rule['symbol_json']:
+            raise ValueError('Broker symbol metadata missing for '+instruments.display(mapping['instrument'])+' on '+slave['name']+'.')
+        return rule
     async def sync_mapping(self,mid):
         mapping=store.one('SELECT * FROM mappings WHERE id=?',(mid,))
         if not mapping or mapping['status'] in ('closed','failed'):return
@@ -240,12 +268,13 @@ class Engine:
         if mapping['master_order'] and not mapping['slave_position'] and store.one("SELECT 1 FROM commands WHERE mapping_id=? AND status IN ('sending','uncertain')",(mid,)):return
         if source['closed'] and store.one("SELECT 1 FROM commands WHERE mapping_id=? AND kind='close' AND status IN ('sending','uncertain')",(mid,)):return
         if await pending_orders.sync(self,mapping,source,slave):return
+        rule=self.slave_rule(slave,mapping)
         if not mapping['slave_position']:
             # Never open a previously paused or already-closed signal after a restart.
             if source['closed'] or store.setting('paused')!='false' or not slave['enabled']:
                 store.execute("UPDATE mappings SET status='closed',error='Entry closed or paused before execution' WHERE id=?",(mid,));return
             store.execute("UPDATE mappings SET status='opening' WHERE id=?",(mid,))
-            request=M.ProtoOANewOrderReq(ctidTraderAccountId=slave['broker_id'],symbolId=slave['symbol_id'],orderType=1,tradeSide=source['side'],volume=mapping['initial_slave'],label=mapping['label'],clientOrderId=mid)
+            request=M.ProtoOANewOrderReq(ctidTraderAccountId=slave['broker_id'],symbolId=rule['symbol_id'],orderType=1,tradeSide=source['side'],volume=mapping['initial_slave'],label=mapping['label'],clientOrderId=mid)
             # Master protection is included as relative distance where possible, then set to absolute master prices after fill.
             sign=1 if source['side']==1 else -1
             for field,key in [('relativeStopLoss','sl'),('relativeTakeProfit','tp')]:
@@ -267,7 +296,7 @@ class Engine:
         position=store.one('SELECT * FROM positions WHERE account_id=? AND position_id=?',(slave['id'],mapping['slave_position']))
         if not position or position['status']=='closed':
             store.execute("UPDATE mappings SET status='closed',error=NULL WHERE id=?",(mid,));return
-        symbol=json.loads(slave['symbol_json']);step=int(symbol['stepVolume']);minimum=int(symbol['minVolume'])
+        symbol=json.loads(rule['symbol_json']);step=int(symbol['stepVolume']);minimum=int(symbol['minVolume'])
         target=remaining_volume(mapping['initial_slave'],source['volume'],mapping['initial_master'],step)
         # A positive residual below broker minimum is retained until the master closes.
         if source['volume']>0 and target<minimum:target=minimum
@@ -493,6 +522,7 @@ class Engine:
                         liquidation=c.execute('SELECT status FROM liquidations WHERE account_id=?',(aid,)).fetchone()
                         if liquidation and liquidation['status']!='flat':raise ValueError('Wait for the emergency stop to confirm this account is flat.')
                         c.execute('DELETE FROM accounts WHERE id=?',(aid,))
+                        c.execute('DELETE FROM account_instruments WHERE account_id=?',(aid,))
                         c.execute('DELETE FROM risk_limits WHERE account_id=?',(aid,));c.execute('DELETE FROM risk_days WHERE account_id=?',(aid,))
                         c.execute('DELETE FROM liquidations WHERE account_id=?',(aid,));c.execute('DELETE FROM account_removals WHERE account_id=?',(aid,))
                         c.execute("DELETE FROM engine_status WHERE key=?",('reconciled:'+aid,))

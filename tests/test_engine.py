@@ -21,6 +21,8 @@ def position(pid=101,volume=10000,sl=None,tp=None,label='',stamp=None,status=1,s
 def add_account(aid,role,broker_id,env='live'):
     store.execute('''INSERT INTO accounts(id,broker_id,environment,token_id,name,provider,kind,role,lots,enabled,symbol_name,symbol_id,symbol_json,currency,status)
         VALUES(?,?,?,'grant',?,'Pepperstone','real',?,.2,1,'XAUUSD',10,?,'USD','connected')''',(aid,broker_id,env,aid,role,json.dumps(SYMBOL)))
+    store.execute('''INSERT OR REPLACE INTO account_instruments(account_id,instrument,symbol_name,symbol_id,symbol_json,lots,enabled)
+        VALUES(?,'XAUUSD','XAUUSD',10,?,0.2,1)''',(aid,json.dumps(SYMBOL)))
 
 class FakeConnection:
     alive=True
@@ -30,7 +32,7 @@ class FakeConnection:
         if self.failure:raise self.failure
         self.clock+=100
         if isinstance(request,M.ProtoOANewOrderReq):
-            p=position(201,request.volume,label=request.label,stamp=self.clock)
+            p=position(201,request.volume,label=request.label,stamp=self.clock,symbol=request.symbolId)
             sign=1 if request.tradeSide==1 else -1
             if request.HasField('relativeStopLoss') and request.relativeStopLoss:
                 p.stopLoss=p.price-sign*request.relativeStopLoss/100000

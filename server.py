@@ -12,7 +12,7 @@ from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
-from copier import store, oauth
+from copier import store, oauth, instruments
 
 DB=os.environ.get('DATABASE_PATH','data/copier.db')
 ORIGIN=os.environ.get('APP_ORIGIN','http://localhost:8080').rstrip('/')
@@ -57,11 +57,28 @@ def validate_account(body,c):
     if provider=='FTMO' and kind!='simulated':raise ValueError('FTMO capital is classified as simulated capital.')
     if role=='overlord' and c.execute("SELECT 1 FROM accounts WHERE role='overlord'").fetchone():raise ValueError('An Overlord source is already configured.')
     if role=='master' and c.execute("SELECT 1 FROM accounts WHERE role='master'").fetchone():raise ValueError('A master is already configured.')
-    lots=float(body.get('lots',.1))
-    if not math.isfinite(lots) or not .01<=lots<=100:raise ValueError('Lots must be between 0.01 and 100.')
-    symbol=str(body.get('symbol','XAUUSD')).strip()
-    if not symbol or len(symbol)>40:raise ValueError('Invalid symbol name.')
-    return discovered,name,provider,kind,role,lots,symbol
+    raw=body.get('instruments')
+    if raw is None:
+        lots=float(body.get('lots',.1))
+        if not math.isfinite(lots) or not .01<=lots<=100:raise ValueError('Lots must be between 0.01 and 100.')
+        symbol=str(body.get('symbol','XAUUSD')).strip()
+        if not symbol or len(symbol)>40:raise ValueError('Invalid symbol name.')
+        rows=[{'instrument':'XAUUSD','symbol':symbol,'lots':lots}]
+    else:
+        if not isinstance(raw,list) or not 1<=len(raw)<=len(instruments.CATALOG):raise ValueError('Configure at least one supported instrument.')
+        rows=[];seen=set()
+        for item in raw:
+            if not isinstance(item,dict):raise ValueError('Invalid instrument settings.')
+            key=str(item.get('instrument','')).strip().upper()
+            if key not in instruments.CATALOG or key in seen:raise ValueError('Unknown or duplicate instrument.')
+            seen.add(key)
+            symbol=str(item.get('symbol','')).strip()
+            if not symbol or len(symbol)>40:raise ValueError('Invalid symbol name.')
+            lots=float(item.get('lots',.1))
+            if not math.isfinite(lots) or not .01<=lots<=100:raise ValueError('Lots must be between 0.01 and 100.')
+            rows.append({'instrument':key,'symbol':symbol,'lots':lots})
+    primary=next((x for x in rows if x['instrument']=='XAUUSD'),rows[0])
+    return discovered,name,provider,kind,role,primary['lots'],primary['symbol'],rows
 
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self,*args,**kwargs):
@@ -223,23 +240,44 @@ class Handler(SimpleHTTPRequestHandler):
                     event='Protection rules updated.'
                 elif path=='/api/accounts':
                     c.execute('BEGIN IMMEDIATE')
-                    d,name,provider,kind,role,lots,symbol=validate_account(body,c)
+                    d,name,provider,kind,role,lots,symbol,instrument_rows=validate_account(body,c)
                     c.execute('''INSERT INTO accounts(id,broker_id,environment,token_id,name,provider,kind,role,lots,enabled,symbol_name)
                         VALUES(?,?,?,?,?,?,?,?,?,0,?)''',(d['id'],d['broker_id'],d['environment'],d['token_id'],name,provider,kind,role,lots,symbol))
+                    for item in instrument_rows:
+                        c.execute('INSERT INTO account_instruments(account_id,instrument,symbol_name,lots,enabled) VALUES(?,?,?,?,1)',(d['id'],item['instrument'],item['symbol'],item['lots']))
                     event='cTrader account added: '+name+' · '+role
                 elif path=='/api/rules':
                     account=c.execute('SELECT * FROM accounts WHERE id=?',(body.get('id'),)).fetchone()
                     if not account or account['role'] not in ('master','slave'):raise ValueError('Copy target account not found.')
                     if account['role']=='master' and not c.execute("SELECT 1 FROM accounts WHERE role='overlord'").fetchone():raise ValueError('A master copy rule is only available when an Overlord source is configured.')
-                    lots=float(body.get('lots'));enabled=body.get('enabled')
-                    if not isinstance(enabled,bool) or not math.isfinite(lots) or not .01<=lots<=100:raise ValueError('Invalid lots or activation setting.')
+                    enabled=body.get('enabled')
+                    if not isinstance(enabled,bool):raise ValueError('Invalid lots or activation setting.')
                     if enabled and c.execute("SELECT 1 FROM account_removals WHERE account_id=? AND status='queued'",(account['id'],)).fetchone():raise ValueError('Account removal is pending.')
                     if enabled and account['status']!='connected':raise ValueError('The copy target must synchronize successfully first.')
-                    if account['symbol_json']:
-                        from copier.engine import lots_to_volume
-                        lots_to_volume(lots,json.loads(account['symbol_json']))
-                    c.execute('UPDATE accounts SET lots=?,enabled=? WHERE id=?',(lots,int(enabled),account['id']))
-                    event='Copy rule saved: '+account['name']+' · '+str(lots)+' Lots · '+('enabled' if enabled else 'paused')
+                    raw=body.get('instruments')
+                    if raw is None:
+                        lots=float(body.get('lots'))
+                        if not math.isfinite(lots) or not .01<=lots<=100:raise ValueError('Invalid lots or activation setting.')
+                        items=[{'instrument':'XAUUSD','lots':lots,'enabled':True}]
+                    else:
+                        if not isinstance(raw,list) or not raw:raise ValueError('Configure at least one instrument rule.')
+                        items=[]
+                        for item in raw:
+                            if not isinstance(item,dict):raise ValueError('Invalid instrument rule.')
+                            key=str(item.get('instrument','')).strip().upper();lots=float(item.get('lots'));flag=item.get('enabled')
+                            if key not in instruments.CATALOG or not isinstance(flag,bool) or not math.isfinite(lots) or not .01<=lots<=100:raise ValueError('Invalid instrument rule.')
+                            if flag and c.execute("SELECT 1 FROM account_removals WHERE account_id=? AND status='queued'",(account['id'],)).fetchone():raise ValueError('Account removal is pending.')
+                            items.append({'instrument':key,'lots':lots,'enabled':flag})
+                        if len({x['instrument'] for x in items})!=len(items):raise ValueError('Duplicate instrument rule.')
+                    from copier.engine import lots_to_volume
+                    for item in items:
+                        row=c.execute('SELECT * FROM account_instruments WHERE account_id=? AND instrument=?',(account['id'],item['instrument'])).fetchone()
+                        if not row:raise ValueError(item['instrument']+' is not configured on this account. Add its broker symbol in account settings first.')
+                        if row['symbol_json']:lots_to_volume(item['lots'],json.loads(row['symbol_json']))
+                        c.execute('UPDATE account_instruments SET lots=?,enabled=? WHERE account_id=? AND instrument=?',(item['lots'],int(item['enabled']),account['id'],item['instrument']))
+                    primary=c.execute("SELECT * FROM account_instruments WHERE account_id=? ORDER BY CASE instrument WHEN 'XAUUSD' THEN 0 ELSE 1 END, instrument LIMIT 1",(account['id'],)).fetchone()
+                    if primary:c.execute('UPDATE accounts SET lots=?,enabled=?,symbol_name=?,symbol_id=?,symbol_json=? WHERE id=?',(primary['lots'],int(enabled),primary['symbol_name'],primary['symbol_id'],primary['symbol_json'],account['id']))
+                    event='Copy rule saved: '+account['name']+' · '+', '.join(item['instrument']+' '+str(item['lots'])+' Lots '+('enabled' if item['enabled'] else 'paused') for item in items)+' · '+('enabled' if enabled else 'paused')
                 elif path=='/api/risk':
                     from copier.risk import day_key
                     account=c.execute("SELECT * FROM accounts WHERE id=? AND role='slave'",(body.get('id'),)).fetchone()
@@ -276,12 +314,44 @@ class Handler(SimpleHTTPRequestHandler):
                 elif path=='/api/account/update':
                     account=c.execute('SELECT * FROM accounts WHERE id=?',(body.get('id'),)).fetchone()
                     if not account:raise ValueError('Account not found.')
-                    name=str(body.get('name',account['name'])).strip();symbol=str(body.get('symbol',account['symbol_name'])).strip()
-                    if not name or len(name)>60 or not symbol or len(symbol)>40:raise ValueError('Invalid account name or symbol name.')
-                    if symbol!=account['symbol_name']:
-                        if c.execute("SELECT 1 FROM mappings WHERE (master_account=? OR slave_account=?) AND status NOT IN ('closed','failed')",(account['id'],account['id'])).fetchone():raise ValueError('The symbol cannot be changed while active position mappings exist.')
-                        c.execute("UPDATE accounts SET name=?,symbol_name=?,status='pending',enabled=0 WHERE id=?",(name,symbol,account['id']))
-                    else:c.execute('UPDATE accounts SET name=? WHERE id=?',(name,account['id']))
+                    name=str(body.get('name',account['name'])).strip()
+                    if not name or len(name)>60:raise ValueError('Invalid account name.')
+                    updates={}
+                    if 'instruments' in body:
+                        raw=body.get('instruments')
+                        if not isinstance(raw,list):raise ValueError('Invalid instrument settings.')
+                        for item in raw:
+                            if not isinstance(item,dict):raise ValueError('Invalid instrument settings.')
+                            key=str(item.get('instrument','')).strip().upper()
+                            if key not in instruments.CATALOG:raise ValueError('Unknown instrument.')
+                            symbol=str(item.get('symbol','')).strip()
+                            if len(symbol)>40:raise ValueError('Invalid symbol name.')
+                            updates[key]=symbol
+                    elif 'symbol' in body:
+                        symbol=str(body.get('symbol',account['symbol_name'])).strip()
+                        if not symbol or len(symbol)>40:raise ValueError('Invalid symbol name.')
+                        updates['XAUUSD']=symbol
+                    changed=False
+                    for key,symbol in updates.items():
+                        row=c.execute('SELECT * FROM account_instruments WHERE account_id=? AND instrument=?',(account['id'],key)).fetchone()
+                        if not symbol:
+                            if c.execute("SELECT COUNT(*) n FROM account_instruments WHERE account_id=?",(account['id'],)).fetchone()['n']<=1:raise ValueError('At least one instrument must remain configured.')
+                            if c.execute("SELECT 1 FROM mappings WHERE (master_account=? OR slave_account=?) AND instrument=? AND status NOT IN ('closed','failed')",(account['id'],account['id'],key)).fetchone():raise ValueError('The '+key+' symbol cannot be changed while active position mappings exist.')
+                            if row:c.execute('DELETE FROM account_instruments WHERE account_id=? AND instrument=?',(account['id'],key));changed=True
+                            continue
+                        if row:
+                            if row['symbol_name']!=symbol:
+                                if c.execute("SELECT 1 FROM mappings WHERE (master_account=? OR slave_account=?) AND instrument=? AND status NOT IN ('closed','failed')",(account['id'],account['id'],key)).fetchone():raise ValueError('The '+key+' symbol cannot be changed while active position mappings exist.')
+                                c.execute('UPDATE account_instruments SET symbol_name=?,symbol_id=NULL,symbol_json=NULL WHERE account_id=? AND instrument=?',(symbol,account['id'],key));changed=True
+                        else:
+                            c.execute('INSERT INTO account_instruments(account_id,instrument,symbol_name,lots,enabled) VALUES(?,?,?,?,1)',(account['id'],key,symbol,account['lots'] or .1));changed=True
+                    c.execute('UPDATE accounts SET name=? WHERE id=?',(name,account['id']))
+                    if changed:
+                        # A short synchronization pass resolves the changed broker symbols.
+                        # Other instruments remain configured and copying is not disabled.
+                        c.execute("UPDATE accounts SET status='pending' WHERE id=?",(account['id'],))
+                        primary=c.execute("SELECT * FROM account_instruments WHERE account_id=? ORDER BY CASE instrument WHEN 'XAUUSD' THEN 0 ELSE 1 END, instrument LIMIT 1",(account['id'],)).fetchone()
+                        if primary:c.execute('UPDATE accounts SET lots=?,symbol_name=?,symbol_id=?,symbol_json=? WHERE id=?',(primary['lots'],primary['symbol_name'],primary['symbol_id'],primary['symbol_json'],account['id']))
                     event='Account settings updated: '+name
                 elif path=='/api/password':
                     user=c.execute('SELECT * FROM users WHERE id=?',(session['user_id'],)).fetchone()

@@ -231,3 +231,11 @@ body.app-mode .stat:first-child{background:linear-gradient(130deg,rgba(30,28,50,
   .topbar .nav-switch>button svg.chev{width:13px;height:13px}
   .topbar .nav-switch .menu{left:0}
 }
+
+/* Per-instrument copy rules: each account shows its own broker symbol and lots. */
+.instrument-rule{margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:9px;background:#0e111a}
+.instrument-rule .toggle-row strong{font-size:12px}
+.instrument-rule .toggle-row small{font-size:10px}
+.instrument-rule label{margin-top:10px}
+.instrument-rule+.instrument-rule{margin-top:10px}
+.rule-card>.switch-label{margin-top:16px}

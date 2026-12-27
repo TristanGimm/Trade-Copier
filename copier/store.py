@@ -53,6 +53,10 @@ def init():
           symbol_json TEXT,currency TEXT,balance REAL,equity REAL,unrealized REAL,margin REAL,
           status TEXT NOT NULL DEFAULT 'pending',error TEXT,updated REAL,account_type INTEGER,
           UNIQUE(broker_id,environment));
+        CREATE TABLE IF NOT EXISTS account_instruments(
+          account_id TEXT NOT NULL,instrument TEXT NOT NULL,symbol_name TEXT NOT NULL,
+          symbol_id INTEGER,symbol_json TEXT,lots REAL NOT NULL DEFAULT 0.1,enabled INTEGER NOT NULL DEFAULT 1,
+          PRIMARY KEY(account_id,instrument));
         CREATE UNIQUE INDEX IF NOT EXISTS single_master ON accounts(role) WHERE role='master';
         CREATE UNIQUE INDEX IF NOT EXISTS single_overlord ON accounts(role) WHERE role='overlord';
         CREATE TABLE IF NOT EXISTS positions(
@@ -62,11 +66,12 @@ def init():
         CREATE TABLE IF NOT EXISTS master_positions(
           account_id TEXT,position_id INTEGER,initial_volume INTEGER,volume INTEGER,side INTEGER,
           sl REAL,tp REAL,price REAL,updated INTEGER,closed INTEGER DEFAULT 0,eligible INTEGER DEFAULT 0,
-          PRIMARY KEY(account_id,position_id));
+          instrument TEXT NOT NULL DEFAULT 'XAUUSD',PRIMARY KEY(account_id,position_id));
         CREATE TABLE IF NOT EXISTS mappings(
           id TEXT PRIMARY KEY,master_account TEXT,master_position INTEGER,slave_account TEXT,
           slave_position INTEGER,initial_master INTEGER,initial_slave INTEGER,label TEXT UNIQUE,
           status TEXT,sl REAL,tp REAL,close_target INTEGER,error TEXT,latency_ms REAL,created REAL,
+          instrument TEXT NOT NULL DEFAULT 'XAUUSD',
           UNIQUE(master_account,master_position,slave_account));
         CREATE TABLE IF NOT EXISTS commands(
           id TEXT PRIMARY KEY,mapping_id TEXT,kind TEXT,payload TEXT,status TEXT,error TEXT,created REAL,completed REAL);
@@ -92,6 +97,18 @@ def init():
                 c.execute('ALTER TABLE mappings RENAME COLUMN '+previous+' TO '+current)
                 columns.remove(previous);columns.add(current)
         c.execute("UPDATE accounts SET role='slave' WHERE role='follower'")
+        columns={r[1] for r in c.execute('PRAGMA table_info(mappings)')}
+        if 'instrument' not in columns:
+            c.execute("ALTER TABLE mappings ADD COLUMN instrument TEXT NOT NULL DEFAULT 'XAUUSD'")
+            columns.add('instrument')
+        master_columns={r[1] for r in c.execute('PRAGMA table_info(master_positions)')}
+        if 'instrument' not in master_columns:
+            c.execute("ALTER TABLE master_positions ADD COLUMN instrument TEXT NOT NULL DEFAULT 'XAUUSD'")
+        # Every pre-existing account starts with its XAU/USD configuration as
+        # the first per-instrument rule. Additional instruments can be added
+        # per account without touching other instruments or open mappings.
+        c.execute('''INSERT OR IGNORE INTO account_instruments(account_id,instrument,symbol_name,symbol_id,symbol_json,lots,enabled)
+            SELECT id,'XAUUSD',symbol_name,symbol_id,symbol_json,lots,1 FROM accounts''')
         for name in ('protection_initialized','sl_override','tp_override'):
             if name not in columns:c.execute('ALTER TABLE mappings ADD COLUMN '+name+' INTEGER NOT NULL DEFAULT 0')
         for name in ('master_order','slave_order'):
@@ -136,6 +153,16 @@ def setting(key, default=None):
 def account(account_id):
     return one('SELECT * FROM accounts WHERE id=?',(account_id,))
 
+def account_instruments(account_id):
+    return rows('SELECT * FROM account_instruments WHERE account_id=?',(account_id,))
+
+def instrument_rule(account_id,instrument):
+    return one('SELECT * FROM account_instruments WHERE account_id=? AND instrument=?',(account_id,instrument))
+
+def instrument_for_symbol(account_id,symbol_id):
+    """Resolve a broker symbol id on one account to its canonical instrument."""
+    return one('SELECT * FROM account_instruments WHERE account_id=? AND symbol_id=?',(account_id,int(symbol_id)))
+
 def performance(account,now=None):
     """Uncapped trading returns since connection; transfers never become profit."""
     from datetime import datetime
@@ -156,8 +183,11 @@ def performance(account,now=None):
 
 def public_state():
     accounts=rows('SELECT * FROM accounts ORDER BY role DESC,name')
-    from . import risk
+    from . import risk, instruments
+    order={key:i for i,key in enumerate(instruments.ORDER)}
     for a in accounts:
+        a['instruments']=rows('SELECT instrument,symbol_name,symbol_id,lots,enabled FROM account_instruments WHERE account_id=?',(a['id'],))
+        a['instruments'].sort(key=lambda x:(order.get(x['instrument'],99),x['instrument']))
         a['performance']=performance(a)
         a['risk']=risk.view(a) if a['role']=='slave' else None
         for key in ('token_id','symbol_json'):
@@ -185,6 +215,7 @@ def public_state():
                 audit=rows('SELECT * FROM audit ORDER BY id DESC LIMIT 100'),
                 commands=rows("SELECT id,mapping_id,kind,status,error,created,completed FROM commands ORDER BY created DESC LIMIT 100"),
                 discovered=rows('SELECT id,broker_id,environment,login,broker FROM discovered'),
+                instrument_catalog=instruments.catalog(),
                 paused=setting('paused')!='false',engine=status,
                 configured=bool(os.environ.get('CTRADER_CLIENT_ID') and os.environ.get('CTRADER_CLIENT_SECRET') and os.environ.get('TOKEN_ENCRYPTION_KEY')),
                 removals=rows('SELECT * FROM account_removals'),mode='broker',brokerConnected=healthy,health=checks,safety=dict(latched=setting('safety_latched')=='true',policy=policy(),liquidations=rows('SELECT * FROM liquidations'),actions=rows('SELECT * FROM safety_actions ORDER BY created DESC LIMIT 100')))

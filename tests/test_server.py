@@ -52,6 +52,13 @@ class Integration(unittest.TestCase):
         store.execute("UPDATE accounts SET status='connected',updated=?",(time.time(),));store.set_status('safety_heartbeat',time.time());store.set_status('connection:live',True);store.set_status('reconciled:live:1',time.time());store.set_status('reconciled:live:2',time.time());store.set_status('heartbeat',time.time());store.set_status('trading_enabled',True)
         self.assertEqual(self.request('/api/rules',{'id':'live:2','lots':float('nan'),'enabled':True},cookie,csrf)[0],400)
         self.assertEqual(self.request('/api/rules',{'id':'live:2','lots':.3,'enabled':True},cookie,csrf)[0],200)
+        self.assertEqual(self.request('/api/account/update',{'id':'live:2','name':'Challenge','instruments':[{'instrument':'XAUUSD','symbol':'XAUUSD'},{'instrument':'NAS100','symbol':'US100.cash'}]},cookie,csrf)[0],200)
+        store.execute("UPDATE accounts SET status='connected' WHERE id='live:2'")
+        self.assertEqual(self.request('/api/rules',{'id':'live:2','enabled':True,'instruments':[{'instrument':'XAUUSD','lots':.3,'enabled':True},{'instrument':'NAS100','lots':.15,'enabled':True}]},cookie,csrf)[0],200)
+        state=self.request('/api/state',cookie=cookie)[1];slave_state=next(a for a in state['accounts'] if a['id']=='live:2');rules={r['instrument']:r for r in slave_state['instruments']}
+        self.assertEqual(rules['XAUUSD']['lots'],.3);self.assertEqual((rules['NAS100']['symbol_name'],rules['NAS100']['lots'],rules['NAS100']['enabled']),('US100.cash',.15,1))
+        self.assertTrue(any(x['key']=='NAS100' for x in state['instrument_catalog']))
+        self.assertEqual(self.request('/api/rules',{'id':'live:2','enabled':True,'instruments':[{'instrument':'US500','lots':.1,'enabled':True}]},cookie,csrf)[0],400)
         self.assertEqual(self.request('/api/pause',{'paused':False},cookie,csrf)[0],200)
         state=self.request('/api/state',cookie=cookie)[1];self.assertFalse(state['paused']);self.assertTrue(all(a['equity'] is None for a in state['accounts']))
         self.assertTrue(state['brokerConnected'])

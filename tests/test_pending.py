@@ -6,8 +6,8 @@ from copier.transport import M,BrokerError
 from copier.protocol import OpenApiModelMessages_pb2 as Model
 
 
-def order(oid=501,kind=2,status=1,sl=2990,tp=3040,stamp=None):
-    o=Model.ProtoOAOrder(orderId=oid,tradeData=Model.ProtoOATradeData(symbolId=10,volume=10000,tradeSide=1,openTimestamp=int(time.time()*1000)),orderType=kind,orderStatus=status,utcLastUpdateTimestamp=stamp or int(time.time()*1000),timeInForce=2)
+def order(oid=501,kind=2,status=1,sl=2990,tp=3040,stamp=None,symbol=10,volume=10000):
+    o=Model.ProtoOAOrder(orderId=oid,tradeData=Model.ProtoOATradeData(symbolId=symbol,volume=volume,tradeSide=1,openTimestamp=int(time.time()*1000)),orderType=kind,orderStatus=status,utcLastUpdateTimestamp=stamp or int(time.time()*1000),timeInForce=2)
     if kind==2:o.limitPrice=3000
     else:o.stopPrice=3000
     if kind==6:o.slippageInPoints=10
@@ -98,6 +98,14 @@ class PendingTests(fixtures.EngineTests):
         for kind in (3,6):
             self.master_order(order(oid=500+kind,kind=kind));await self.settle()
         self.assertEqual([r.orderType for r in self.conn.requests if isinstance(r,M.ProtoOANewOrderReq)],[3,6])
+    async def test_nas100_pending_uses_slave_symbol_and_lots(self):
+        from test_instruments import add_instrument,NAS_MASTER,NAS_SLAVE
+        add_instrument('master','NAS100','NAS100',126,NAS_MASTER,0.2)
+        add_instrument('slave','NAS100','US100.cash',335,NAS_SLAVE,0.15)
+        self.master_order(order(symbol=126,volume=100));await self.settle()
+        req=next(r for r in self.conn.requests if isinstance(r,M.ProtoOANewOrderReq))
+        self.assertEqual((req.symbolId,req.volume),(335,15))
+        self.assertEqual(self.mapping()['instrument'],'NAS100')
     async def test_reconciliation_preserves_unfilled_master_order(self):
         self.master_order(order());await self.settle()
         original=self.conn.request

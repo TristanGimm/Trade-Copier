@@ -1,6 +1,6 @@
 # Trade Copier Engine
 
-A self-hosted XAU/USD trade copier built with Python, the cTrader Open API, and a web dashboard. It can copy confirmed position openings directly from one overlord to one master and from there to many slave accounts as the broker and my self-hosted kubernetes infrastructure can support, or relay them through an Overlord --> master --> slaves chain. It then synchronizes stop-loss, take-profit, partial closes, and full closes so everything moves as one.
+A self-hosted multi-instrument trade copier built with Python, the cTrader Open API, and a web dashboard. It copies confirmed trades from one overlord to one master and from there to many slave accounts as the broker and my self-hosted kubernetes infrastructure can support, or relays them through an Overlord --> master --> slaves chain. It then synchronizes stop-loss, take-profit, partial closes, and full closes so everything moves as one. Gold (XAU/USD) and NAS100 are supported; each account maps every instrument to its own broker symbol (for example NAS100 on Pepperstone and US100.cash on FTMO) with its own fixed lot size per destination.
 
 The project connects a practical trading use case with asynchronous communication, persistent state, authentication, and error handling. A central engineering question is how to keep positions synchronized and traceable when connections fail or broker confirmations do not arrive.
 
@@ -8,9 +8,9 @@ The application sends real trading commands. Without authorized accounts, data v
 
 ## Purpose and features
 
-Managing several accounts manually requires repeating entries and subsequent changes. The copier handles that transfer and displays the state of each copy. Each destination has its own configurable fixed lot size. Trading decisions originate on the master account, or on the Overlord source when a relay chain is configured; the copier does not implement an entry strategy.
+Managing several accounts manually requires repeating entries and subsequent changes. The copier handles that transfer and displays the state of each copy. Each destination has its own configurable fixed lot size per instrument (for example separate lots for Gold and NAS100). Trading decisions originate on the master account, or on the Overlord source when a relay chain is configured; the copier does not implement an entry strategy.
 
-Supported scope: one optional Overlord source, one relay master, multiple slaves, and XAU/USD on hedging accounts. There is no application-level slave-count cap; practical scale depends on cTrader request limits, account authorization, and server capacity.
+Supported scope: one optional Overlord source, one relay master, multiple slaves, and XAU/USD plus NAS100 on hedging accounts. Each account has broker-specific symbols per instrument and a separate copy rule per instrument. There is no application-level slave-count cap; practical scale depends on cTrader request limits, account authorization, and server capacity.
 
 - cTrader OAuth and account discovery across multiple cTrader IDs.
 - Optional two-stage relay: Overlord source → one enabled master account → any number of configured slaves. Each hop uses a confirmed broker account and its own lot setting.
@@ -49,6 +49,7 @@ Both processes exchange state through SQLite, without an additional message brok
 | [`copier/engine.py`](copier/engine.py) | Account initialization, broker events, position synchronization, reconciliation, and history imports |
 | [`copier/transport.py`](copier/transport.py) | TLS connections, Protobuf framing, request correlation, heartbeats, and request budgets |
 | [`copier/store.py`](copier/store.py) | Schema, migrations, data access, and filtered dashboard state |
+| [`copier/instruments.py`](copier/instruments.py) | Canonical instrument catalog and semantic broker-symbol validation |
 | [`copier/oauth.py`](copier/oauth.py) | Account authorization, code exchange, token encryption, and token management |
 | [`copier/safety.py`](copier/safety.py) | Entry checks, persistent protection deadlines, and emergency liquidation |
 | [`copier/risk.py`](copier/risk.py) | Loss displays and daily references using the `Europe/Berlin` day boundary |
@@ -57,9 +58,9 @@ Both processes exchange state through SQLite, without an additional message brok
 
 ### Lifecycle of a copy
 
-1. The engine authenticates accounts and loads positions, symbol metadata, and broker volume rules. Master positions already open at startup are not copied retroactively.
-2. With copying enabled, a newly confirmed Overlord position creates a persistent mapping to the enabled relay master. The confirmed relay account then becomes the source for its enabled slaves. Without an Overlord, the configured master copies directly to slaves. A unique constraint prevents duplicate mappings of the same source position to the same target account.
-3. The configured fixed lot size is converted to a valid broker volume. Before sending, the engine checks pause state, safety latches, signal age, and limits.
+1. The engine authenticates accounts and loads positions, symbol metadata, and broker volume rules for every configured instrument. Master positions already open at startup are not copied retroactively.
+2. With copying enabled, a newly confirmed Overlord position creates a persistent mapping to the enabled relay master. The confirmed relay account then becomes the source for its enabled slaves. Without an Overlord, the configured master copies directly to slaves. Mappings carry the canonical instrument (XAUUSD or NAS100); each destination uses its own broker symbol id and per-instrument lot size. A unique constraint prevents duplicate mappings of the same source position to the same target account.
+3. The configured fixed lot size for that instrument is converted to a valid broker volume. Before sending, the engine checks pause state, safety latches, signal age, and limits.
 4. The trading intent is recorded in `commands` and sent through the appropriate live or demo connection. Execution requires a matching broker confirmation.
 5. Each confirmed destination position is linked to its mapping. Subsequent upstream changes determine protection prices and target remaining volume. Manual SL/TP overrides are tracked separately for each field.
 6. After a restart or disconnection, the engine reconciles stored mappings with broker state. Persistent `gimm:` labels help identify entries that have already executed.
@@ -71,8 +72,9 @@ Both processes exchange state through SQLite, without an additional message brok
 | Tables | Purpose |
 |---|---|
 | `accounts`, `discovered`, `oauth_tokens` | Account configuration, authorized broker accounts, and encrypted tokens |
-| `positions`, `master_positions` | Last known broker state and master reference state |
-| `mappings`, `commands` | Master-to-slave mappings and trading intents |
+| `account_instruments` | Per-account broker symbol, symbol metadata, lot size and enable switch for each canonical instrument (XAUUSD, NAS100) |
+| `positions`, `master_positions` | Last known broker state and master reference state, keyed with their instrument |
+| `mappings`, `commands` | Master-to-slave mappings (with canonical instrument) and trading intents |
 | `deals`, `equity_samples` | Imported executions and equity recorded after connection |
 | `settings`, `engine_status`, `audit` | Configuration, process status, and activity records |
 | `safety_timers`, `liquidations`, `safety_actions` | Protection deadlines and emergency actions that survive restarts |
@@ -90,7 +92,7 @@ Access is designed for a private administrator. Passwords use PBKDF2-SHA256 with
 ## Behavior and limitations
 
 - **Pause:** Stops new copies. Existing mappings still receive protection and closing changes. `ENGINE_TRADING_ENABLED=false` disables every trading command, including emergency closes.
-- **Execution:** New confirmed market positions and mirrored limit, stop and stop-limit entry orders use fixed slave lots and follow the master's SL/TP. A take profit is optional. With `copy_without_stop_loss` enabled (default), a master position or pending order without a stop loss is copied immediately and the stop loss is mirrored as soon as it is set; if the slave position still has no stop loss when `unprotected_timeout` expires, the safety stop closes the affected slave and blocks new copies until reset. Disabling `copy_without_stop_loss` skips and logs entries without a stop loss. A copied position keeps its stop loss when the master removes its own, so a slave never runs unprotected; a manual slave change still wins and is reported as an override. Existing pending orders at startup are not copied retroactively. Each broker executes independently; prices and fill timing can differ. Fills reuse the pending mapping without a second market entry.
+- **Execution:** New confirmed market positions and mirrored limit, stop and stop-limit entry orders use the destination's fixed lot size for the mapped instrument and its broker-specific symbol id, and follow the master's SL/TP. A take profit is optional. With `copy_without_stop_loss` enabled (default), a master position or pending order without a stop loss is copied immediately and the stop loss is mirrored as soon as it is set; if the slave position still has no stop loss when `unprotected_timeout` expires, the safety stop closes the affected slave and blocks new copies until reset. Disabling `copy_without_stop_loss` skips and logs entries without a stop loss. A copied position keeps its stop loss when the master removes its own, so a slave never runs unprotected; a manual slave change still wins and is reported as an override. Existing pending orders at startup are not copied retroactively. Each broker executes independently; prices and fill timing can differ. Fills reuse the pending mapping without a second market entry.
 - **Reconnection:** Existing mappings are reconciled. Unmapped master positions created during an outage are not copied later.
 - **Emergency stop:** Closes every position and cancels pending orders on assigned slaves, including manual trades and other instruments. With an Overlord chain it also closes the relay master; the Overlord source stays unchanged. An unavailable broker connection prevents immediate liquidation.
 - **Protection rules:** May close slave positions independently of the master, for example when a position lacks an SL for too long. Defaults and reset conditions are documented in the operating guide.
