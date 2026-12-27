@@ -296,6 +296,28 @@ class Handler(SimpleHTTPRequestHandler):
                     if body.get('day_balance') not in (None,''):
                         c.execute("INSERT OR REPLACE INTO risk_days VALUES(?,?,?,'manual')",(account['id'],day_key(),amount('day_balance')))
                     event='Loss display saved: '+account['name']+' · warnings only, no trading restriction'
+                elif path=='/api/goals':
+                    account=c.execute("SELECT * FROM accounts WHERE id=? AND role='slave'",(body.get('id'),)).fetchone()
+                    if not account:raise ValueError('Slave not found.')
+                    raw=body.get('goals')
+                    if not isinstance(raw,list) or len(raw)>6:raise ValueError('Provide up to six profit goals.')
+                    cleaned=[]
+                    for item in raw:
+                        if not isinstance(item,dict):raise ValueError('Invalid profit goal.')
+                        label=str(item.get('label','')).strip()
+                        if not label or len(label)>40:raise ValueError('Profit goal label must contain 1 to 40 characters.')
+                        target=float(item.get('target'))
+                        if not math.isfinite(target) or not 0.01<=target<=100000000:raise ValueError('Profit target must be a positive amount.')
+                        reference=item.get('reference')
+                        if reference in (None,''):reference=None
+                        else:
+                            reference=float(reference)
+                            if not math.isfinite(reference) or reference<=0:raise ValueError('Starting balance must be a positive amount.')
+                        cleaned.append(dict(label=label,target=target,reference=reference))
+                    c.execute('DELETE FROM profit_goals WHERE account_id=?',(account['id'],))
+                    for position,item in enumerate(cleaned):
+                        c.execute('INSERT INTO profit_goals(account_id,position,label,target,reference,created) VALUES(?,?,?,?,?,?)',(account['id'],position,item['label'],item['target'],item['reference'],time.time()))
+                    event=('Profit goals saved: '+account['name']+' · '+', '.join(x['label']+' +'+str(x['target']) for x in cleaned)) if cleaned else 'Profit goals cleared: '+account['name']
                 elif path=='/api/mapping/resync':
                     mapping=c.execute("SELECT * FROM mappings WHERE id=? AND status='active'",(body.get('id'),)).fetchone()
                     if not mapping:raise ValueError('Active copy not found.')

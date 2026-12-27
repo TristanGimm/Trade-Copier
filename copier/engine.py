@@ -523,6 +523,7 @@ class Engine:
                         if liquidation and liquidation['status']!='flat':raise ValueError('Wait for the emergency stop to confirm this account is flat.')
                         c.execute('DELETE FROM accounts WHERE id=?',(aid,))
                         c.execute('DELETE FROM account_instruments WHERE account_id=?',(aid,))
+                        c.execute('DELETE FROM profit_goals WHERE account_id=?',(aid,))
                         c.execute('DELETE FROM risk_limits WHERE account_id=?',(aid,));c.execute('DELETE FROM risk_days WHERE account_id=?',(aid,))
                         c.execute('DELETE FROM liquidations WHERE account_id=?',(aid,));c.execute('DELETE FROM account_removals WHERE account_id=?',(aid,))
                         c.execute("DELETE FROM engine_status WHERE key=?",('reconciled:'+aid,))

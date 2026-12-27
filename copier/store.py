@@ -84,6 +84,7 @@ def init():
         CREATE TABLE IF NOT EXISTS account_removals(account_id TEXT PRIMARY KEY,status TEXT,error TEXT,created REAL);
         CREATE TABLE IF NOT EXISTS risk_limits(account_id TEXT PRIMARY KEY,initial_balance REAL,max_loss REAL,daily_loss REAL,warning_pct REAL DEFAULT 20);
         CREATE TABLE IF NOT EXISTS risk_days(account_id TEXT,day TEXT,balance REAL,source TEXT,PRIMARY KEY(account_id,day));
+        CREATE TABLE IF NOT EXISTS profit_goals(account_id TEXT NOT NULL,position INTEGER NOT NULL,label TEXT NOT NULL,target REAL NOT NULL,reference REAL,created REAL,PRIMARY KEY(account_id,position));
         CREATE TABLE IF NOT EXISTS safety_timers(id TEXT PRIMARY KEY,started REAL);
         CREATE TABLE IF NOT EXISTS liquidations(account_id TEXT PRIMARY KEY,reason TEXT,status TEXT,created REAL,error TEXT,verified REAL);
         CREATE TABLE IF NOT EXISTS safety_actions(id TEXT PRIMARY KEY,account_id TEXT,kind TEXT,target INTEGER,status TEXT,error TEXT,created REAL,completed REAL);

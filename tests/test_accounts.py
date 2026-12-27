@@ -16,6 +16,11 @@ class AccountTests(fixtures.EngineTests):
         self.assertIsNotNone(store.one("SELECT * FROM discovered WHERE id='slave'"))
         fixtures.add_account('slave','slave',2)
         self.assertEqual(store.account('slave')['role'],'slave')
+    async def test_remove_account_deletes_profit_goals(self):
+        store.execute("INSERT INTO profit_goals VALUES('slave',0,'Step 1',8000,NULL,?)",(time.time(),))
+        self.queue('slave');await self.engine.remove_accounts()
+        self.assertIsNone(store.account('slave'))
+        self.assertFalse(store.rows("SELECT * FROM profit_goals WHERE account_id='slave'"))
     async def test_remove_master_allows_new_master(self):
         self.queue('master');await self.engine.remove_accounts()
         fixtures.add_account('new-master','master',99)

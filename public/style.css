@@ -239,3 +239,27 @@ body.app-mode .stat:first-child{background:linear-gradient(130deg,rgba(30,28,50,
 .instrument-rule label{margin-top:10px}
 .instrument-rule+.instrument-rule{margin-top:10px}
 .rule-card>.switch-label{margin-top:16px}
+
+/* --- Loss proximity bars (purple -> amber -> red) and green profit goals --- */
+.loss-track{height:10px;border-radius:6px;background:#20232f;box-shadow:inset 0 0 0 1px #ffffff0a;margin:10px 0}
+.loss-track i{display:block;height:100%;border-radius:6px;background:linear-gradient(90deg,#ff8f7a,#fc5364);transition:width .45s ease,background .3s ease}
+.loss-budget.level-safe .loss-track i{opacity:.88}
+.loss-budget.level-watch .loss-track i{background:linear-gradient(90deg,#ffa36e,#ff6b5e)}
+.loss-budget.level-watch .loss-value,.loss-budget.level-watch .toggle-row span{color:#ffb37a}
+.loss-budget.level-watch .loss-track i{box-shadow:0 0 10px #ff7b8a44}
+.loss-budget.level-danger .loss-track i,.loss-budget.level-breached .loss-track i{background:linear-gradient(90deg,#ff7b8a,#fc5364);box-shadow:0 0 14px #fc536477}
+.loss-budget.level-danger .loss-value,.loss-budget.level-breached .loss-value{color:#ff7b8b}
+.goal-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-top:18px;padding-top:16px;border-top:1px solid var(--line);font-size:9px;letter-spacing:1.5px;text-transform:uppercase;color:#8f97ab;font-weight:650}
+.goal-heading small{letter-spacing:0;text-transform:none;font-weight:400;font-size:9px;color:var(--muted)}
+.goal-budget{padding:12px 0 4px}
+.goal-budget+.goal-budget{margin-top:6px;border-top:1px dashed #2a2f3e}
+.goal-track{height:10px;border-radius:6px;background:#1b2420;box-shadow:inset 0 0 0 1px #ffffff0a;overflow:hidden;margin:10px 0}
+.goal-track i{display:block;height:100%;border-radius:6px;background:linear-gradient(90deg,#1fa866,#36d779);box-shadow:0 0 12px #36d77933;transition:width .45s ease}
+.goal-budget.goal-reached .goal-track i{background:linear-gradient(90deg,#36d779,#8af2b4);box-shadow:0 0 14px #36d77966}
+.goal-budget.goal-reached .loss-value{color:var(--green)}
+.goal-badge{display:inline-flex;align-items:center;font-size:9px;border-radius:5px;padding:4px 7px;font-weight:650;letter-spacing:.4px;background:#20263a;color:#9aa3ba}
+.goal-budget.goal-reached .goal-badge{background:#173324;color:var(--green)}
+.goal-edit{border:1px solid var(--line);border-radius:9px;padding:12px 14px 14px;margin:0 0 10px}
+.goal-edit legend{padding:0 6px;color:#c9c5e8;font-size:11px;font-weight:600}
+.goal-edit label{margin-top:10px}
+@media(max-width:700px){.goal-heading{flex-direction:column;gap:4px}}

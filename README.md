@@ -20,7 +20,7 @@ Supported scope: one optional Overlord source, one relay master, multiple slaves
 - Combined portfolio equity and trading return (amount and percentage) since connection, with Berlin-day and period filters; position mappings, connection diagnostics, and activity log.
 - Trade journal, equity recording, analytics, and CSV export based on broker data.
 - Configurable technical protection rules and an emergency stop.
-- Per-slave loss displays that do not trigger trading commands.
+- Per-slave loss displays with a red progress bar that shifts to amber and then warning red as headroom shrinks, plus configurable profit goals (for example Step 1 and Step 2 targets) shown as green progress bars. None of this triggers trading commands.
 
 ## Architecture
 
@@ -52,7 +52,7 @@ Both processes exchange state through SQLite, without an additional message brok
 | [`copier/instruments.py`](copier/instruments.py) | Canonical instrument catalog and semantic broker-symbol validation |
 | [`copier/oauth.py`](copier/oauth.py) | Account authorization, code exchange, token encryption, and token management |
 | [`copier/safety.py`](copier/safety.py) | Entry checks, persistent protection deadlines, and emergency liquidation |
-| [`copier/risk.py`](copier/risk.py) | Loss displays and daily references using the `Europe/Berlin` day boundary |
+| [`copier/risk.py`](copier/risk.py) | Loss displays, profit goal progress, and daily references using the `Europe/Berlin` day boundary |
 | [`copier/protocol/`](copier/protocol/) | Spotware Protobuf schemas and generated Python classes |
 | [`tests/`](tests/) | Tests with simulated broker responses, DOM tests, and browser tests |
 
@@ -79,6 +79,7 @@ Both processes exchange state through SQLite, without an additional message brok
 | `settings`, `engine_status`, `audit` | Configuration, process status, and activity records |
 | `safety_timers`, `liquidations`, `safety_actions` | Protection deadlines and emergency actions that survive restarts |
 | `risk_limits`, `risk_days` | Loss displays and daily references |
+| `profit_goals` | Per-slave profit targets (label, amount, optional starting balance) shown as green progress bars |
 | `users`, `sessions`, `oauth_pending` | Administrator access, sessions, and pending authorizations |
 
 ### Technical choices
@@ -96,6 +97,6 @@ Access is designed for a private administrator. Passwords use PBKDF2-SHA256 with
 - **Reconnection:** Existing mappings are reconciled. Unmapped master positions created during an outage are not copied later.
 - **Emergency stop:** Closes every position and cancels pending orders on assigned slaves, including manual trades and other instruments. With an Overlord chain it also closes the relay master; the Overlord source stays unchanged. An unavailable broker connection prevents immediate liquidation.
 - **Protection rules:** May close slave positions independently of the master, for example when a position lacks an SL for too long. Defaults and reset conditions are documented in the operating guide.
-- **Loss displays:** Show remaining headroom in account currency. They do not automatically block or close positions and do not implement complete prop-challenge rule monitoring.
+- **Loss displays:** Show remaining headroom in account currency with a progress bar that fills red as losses approach the limit (amber at half, warning red inside the configured warning band). Configurable profit goals show green progress from each starting balance to its target; the next goal starts at the previous goal's target balance unless a manual starting balance is set. Display only: they do not automatically block or close positions and do not implement complete prop-challenge rule monitoring.
 - **Analytics:** Maximum drawdown uses cumulative realized trading P&L. History imports start with the last 90 days; equity samples begin after connection. There is no automatic currency conversion. API output limits may restrict long-term analysis.
 - **Deployment:** One local engine instance, without distributed failover. Direct engine execution requires a Unix system such as Linux or macOS because it uses `fcntl`; Docker is an option on Windows.
